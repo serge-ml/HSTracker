@@ -95,6 +95,8 @@ final class Player {
     private static let InitialMaxHealth = 30
     private static let InitialMaxMana = 10
     private static let InitialMaxHandSize = 10
+    // Battlegrounds gold caps here unless an anomaly or hero effect raises it
+    static let InitialMaxGold = 10
     
     var originalClass: CardClass?
     var currentClass: CardClass?
@@ -105,6 +107,7 @@ final class Player {
     var maxHealth = InitialMaxHealth
     var maxMana = InitialMaxMana
     var maxHandSize = InitialMaxHandSize
+    var maxGold = InitialMaxGold
     var corpsesLeft: Int?
     var heroPowerCount = 0
     var spellsPlayedCount: Int {
@@ -137,10 +140,23 @@ final class Player {
         return deadMinionsCards.last
     }
     var deadMinionsCards = [Entity]()
-    var slimedMinions = [Entity]()
     var secretsTriggeredCards = [Entity]()
     var beatrixCardIds: Set<Int> = []
     var beatrixCopiedCard: String?
+
+    /// The cards Godfrey the Betrayer has burned into the void, as HDT's
+    /// `Player.GodfreyCards` tracks them: each burn creates a new hidden entity in
+    /// the void and separately reveals which entity it copied, and the two arrive
+    /// from different log lines, so they are paired up as they come in.
+    var godfreyCards: [GodfreyOverdrawnCard] {
+        godfreyLock.around { _godfreyCards }
+    }
+
+    // The log reader adds and returns burns while the main thread prunes the
+    // list on every tracker update (Sentry HSTRACKER-348), so every access to
+    // it goes through godfreyLock.
+    private var _godfreyCards: [GodfreyOverdrawnCard] = []
+    private let godfreyLock = UnfairLock()
 
     var hasCoin: Bool {
         return hand.any { $0.isTheCoin }
@@ -210,7 +226,6 @@ final class Player {
     var pastHeroPowers = Set<String>()
 
     var name: String?
-    var tracker: Tracker?
     var drawnCardsMatchDeck = true
 
 	init(local: Bool, game: Game) {
@@ -228,6 +243,7 @@ final class Player {
         maxMana = Player.InitialMaxMana
         maxHealth = Player.InitialMaxHealth
         maxHandSize = Player.InitialMaxHandSize
+        maxGold = Player.InitialMaxGold
         corpsesLeft = nil
         hasDeathKnightTourist = false
         spellsPlayedCards.removeAll()
@@ -241,7 +257,6 @@ final class Player {
         entitiesDiscardedFromHand.removeAll()
         secretsTriggeredCards.removeAll()
         deadMinionsCards.removeAll()
-        slimedMinions.removeAll()
         deathrattlesPlayedCount = 0
         heroPowerCount = 0
         offeredEntityIds.removeAll()
@@ -261,10 +276,102 @@ final class Player {
         isPlayingWhizbang = false
         beatrixCardIds.removeAll()
         beatrixCopiedCard = nil
+        godfreyLock.around {
+            _godfreyCards.removeAll()
+        }
+    }
+
+    // MARK: - Godfrey the Betrayer
+    //
+    // Ports HDT's Player.AddGodfreyNewEntityId / AddGodfreyCopiedEntityId /
+    // ReturnGodfreyCard / MarkReturnedGodfreyCard / GetGodfreyCardIdsToDisplay.
+
+    /// The TRIGGER_VISUAL block that burns a card creates the void entity first.
+    func addGodfreyNewEntityId(_ entityId: Int) {
+        godfreyLock.around {
+            _godfreyCards.append(GodfreyOverdrawnCard(newEntityId: entityId))
+        }
+    }
+
+    /// The BURNED_CARD metadata that follows names the entity it was copied from.
+    /// It pairs with the first burn still missing one; a copy arriving with no
+    /// pending burn starts its own entry.
+    func addGodfreyCopiedEntityId(_ entityId: Int) {
+        godfreyLock.around {
+            if let index = _godfreyCards.firstIndex(where: { $0.copiedEntityId == nil }) {
+                _godfreyCards[index].copiedEntityId = entityId
+            } else {
+                _godfreyCards.append(GodfreyOverdrawnCard(copiedEntityId: entityId))
+            }
+        }
+    }
+
+    func returnGodfreyCard(newEntityId: Int, copiedEntityId: Int) {
+        godfreyLock.around {
+            guard let index = _godfreyCards.firstIndex(where: {
+                $0.newEntityId == newEntityId || (copiedEntityId > 0 && $0.copiedEntityId == copiedEntityId)
+            }) else {
+                return
+            }
+            // The opponent's returned entity is not revealed, so the user should not learn which card
+            // left the void. Keep showing all candidates until the entity is revealed, unless there
+            // is no ambiguity.
+            if isLocalPlayer || _godfreyCards.count == 1 {
+                markReturnedGodfreyCard(_godfreyCards[index])
+                _godfreyCards.remove(at: index)
+            } else {
+                _godfreyCards[index].returnedToHand = true
+            }
+        }
+    }
+
+    private func markReturnedGodfreyCard(_ returnedCard: GodfreyOverdrawnCard) {
+        guard !isLocalPlayer else { return }
+        guard let newEntityId = returnedCard.newEntityId,
+              let copiedEntityId = returnedCard.copiedEntityId,
+              let newEntity = game.entities[newEntityId],
+              let copiedEntity = game.entities[copiedEntityId] else {
+            return
+        }
+        newEntity.cardId = copiedEntity.cardId
+        newEntity.info.hidden = false
+        newEntity.info.guessedCardState = .guessed
+        newEntity.info.costReduction += 1
+    }
+
+    /// The entity ids the Overdrawn lens should list, pruning what has since been
+    /// resolved. Called on every tracker update, as HDT calls it from
+    /// Core.UpdatePlayerCards / UpdateOpponentCards.
+    func getGodfreyCardIdsToDisplay() -> [Int] {
+        godfreyLock.around {
+            _godfreyCards.removeAll { card in
+                guard card.returnedToHand, let newEntityId = card.newEntityId,
+                      let entity = game.entities[newEntityId] else {
+                    return false
+                }
+                return entity.hasCardId
+            }
+            // If every remaining card has returned to hand, the void is empty.
+            if _godfreyCards.count > 0 && _godfreyCards.allSatisfy({ $0.returnedToHand }) {
+                // A single remaining candidate is no longer ambiguous.
+                if _godfreyCards.count == 1 {
+                    markReturnedGodfreyCard(_godfreyCards[0])
+                }
+                _godfreyCards.removeAll()
+            }
+            return _godfreyCards.compactMap { $0.copiedEntityId }
+        }
     }
     
     var currentMana: Int {
         return self.maxMana - (entity?[.resources_used] ?? 0)
+    }
+
+    // The game only starts printing the cap itself once gold reaches it, so the
+    // counter steps aside as soon as RESOURCES has caught up.
+    var shouldShowMaxGold: Bool {
+        return game.isBattlegroundsMatch() && maxGold > Player.InitialMaxGold
+            && maxGold > (game.playerEntity?[.resources] ?? 0)
     }
     
     var displayRevealedCards: [Card] {
@@ -1170,4 +1277,14 @@ final class Player {
             AppDelegate.instance().coreManager.game.updatePlayerTracker(reset: true)
         }
     }
+}
+
+/// One card Godfrey the Betrayer burned into the void - HDT's
+/// `GodfreyOverdrawnCard`. The burn creates `newEntityId` and the metadata that
+/// follows names the `copiedEntityId` it was taken from; only the latter is worth
+/// showing, since it is the one that carries a card id.
+struct GodfreyOverdrawnCard {
+    var newEntityId: Int?
+    var copiedEntityId: Int?
+    var returnedToHand = false
 }

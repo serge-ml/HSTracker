@@ -27,7 +27,6 @@ import SwiftUI
 // SizeHelper.getScaledXPos mirrors; the 1080-reference canvas has already
 // dropped that pillarbox correction; using it here would drift off the
 // game's actual anomaly icon on any non-4:3 window.
-@available(macOS 10.15, *)
 struct AnomalyGuideMulliganTriggerView: View {
     @ObservedObject var anomalyGuides: BattlegroundsAnomalyGuidesViewModel
     let geometrySize: CGSize
@@ -48,6 +47,11 @@ struct AnomalyGuideMulliganTriggerView: View {
                 .contentShape(Rectangle())
                 .onHover { hovering in
                     isHovering = hovering
+                    // HDT's AnomalyGuidesMulliganTrigger_OnMouseEnter/OnMouseLeave:
+                    // hovering the anomaly makes the game blow the card up right
+                    // here, so the overlay is cut away over it.
+                    AppDelegate.instance().coreManager.game.windowManager.rootOverlay?
+                        .viewModel.setMulliganAnomalyMask(hovering ? anomalyCard : nil)
                 }
                 .overlay(tooltip(guide: guide, scale: scale, triggerHeight: height), alignment: .bottom)
                 .background(
@@ -80,8 +84,7 @@ struct AnomalyGuideMulliganTriggerView: View {
     private static func favorableTribes(_ guide: BattlegroundsAnomalyGuide?) -> [Race] {
         let availableRaces = Set(AppDelegate.instance().coreManager.game.availableRaces ?? [])
         return (guide?.favorable_tribes ?? []).compactMap { raceNumber -> Race? in
-            guard raceNumber >= 0, raceNumber < Race.allCases.count else { return nil }
-            let race = Race.allCases[raceNumber]
+            guard let race = Race.allCases[safeIndex: raceNumber] else { return nil }
             return availableRaces.contains(race) ? race : nil
         }
     }

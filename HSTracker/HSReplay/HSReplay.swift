@@ -47,6 +47,8 @@ struct HSReplay {
     static let constructedMulliganGuideV2 = "\(baseApiUrl)/mulligan_v2/overlay/"
     static let constructedMulliganGuideV2Status = "\(baseApiUrl)/mulligan_v2/status/"
     static let tier7TrinketPickStats = "\(baseApiUrl)/battlegrounds/trinket_pick/"
+    // HsReplayClient.PostBattlegroundsTavernPoolObservation, which sends no credentials
+    static let battlegroundsTavernPoolObservationsUrl = "\(baseApiUrl)/battlegrounds/tavern_pool/observations/"
     // Outfinder keyword -> card-id map behind the related-cards summary chips and the pool
     // browser's keyword filter. Path taken from HSReplay-API-Client's
     // OAuthClient.DataQueries.DiscoverPoolKeywordsUrl.
@@ -60,4 +62,14 @@ struct HSReplay {
     static let trinketGuidesUrl = "\(baseUrl)\(baseApi)/battlegrounds/trinket_guides/"
     static let anomalyGuidesUrl = "\(baseUrl)\(baseApi)/battlegrounds/anomaly_guides/"
     static let questGuidesUrl = "\(baseUrl)\(baseApi)/battlegrounds/quest_guides/"
+
+    // Arenasmith. Paths from HSReplay-API-Client's HsReplayClient.cs /
+    // OAuth/OAuthClient.DataQueries.cs.
+    static let arenaHeroPickUrl = "\(baseApiUrl)/arena/hero_pick/"
+    static let arenaCardPickUrl = "\(baseApiUrl)/arena/card_pick/"
+    static let arenaScoreDeckUrl = "\(baseApiUrl)/arena/score_deck/"
+    static let arenaTrialsUrl = "\(baseApiUrl)/arena/trials/"
+    static let arenasmithStatusUrl = "\(baseApiUrl)/arena/arenasmith_status/"
+    static let arenaCardPackagesUrl = "\(baseApiUrl)/arena/card_packages_by_unique_card/"
+    static let arenaCardPackagesFreeUrl = "\(baseApiUrl)/arena/card_packages_by_unique_card/free/"
 }

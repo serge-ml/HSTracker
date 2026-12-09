@@ -19,7 +19,6 @@ import SwiftUI
 // isShown is checked here, in the view holding its own @ObservedObject - see
 // MulliganGuideTrialsExhaustedView for why gating from RootOverlayView doesn't
 // reliably react to a nested ObservableObject.
-@available(macOS 10.15, *)
 struct BattlegroundsInspirationView: View {
     @ObservedObject var viewModel: BattlegroundsInspirationViewModel
 
@@ -124,9 +123,8 @@ struct BattlegroundsInspirationView: View {
     private var lineups: some View {
         ZStack {
             if viewModel.isLoadingData {
-                // mah:ProgressRing, 40x40, white. SwiftUI's ProgressView needs
-                // macOS 11, so this wraps AppKit's spinner - the same control
-                // BobsBuddyPanel already uses for its own loading state.
+                // mah:ProgressRing, 40x40, white - SpinningIndicator, which
+                // Bob's Buddy spins too.
                 SpinningIndicator()
                     .frame(width: 40, height: 40)
             } else if viewModel.hasNoGames {
@@ -174,33 +172,12 @@ struct BattlegroundsInspirationView: View {
     }
 }
 
-// NSProgressIndicator in its spinning style, sized by its SwiftUI frame.
-@available(macOS 10.15, *)
-private struct SpinningIndicator: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSProgressIndicator {
-        let indicator = NSProgressIndicator()
-        indicator.style = .spinning
-        indicator.isIndeterminate = true
-        indicator.controlSize = .regular
-        // The overlay is dark throughout, so force the light-on-dark variant
-        // rather than following the system appearance.
-        indicator.appearance = NSAppearance(named: .vibrantDark)
-        indicator.startAnimation(nil)
-        return indicator
-    }
-
-    func updateNSView(_ nsView: NSProgressIndicator, context: Context) {
-        nsView.startAnimation(nil)
-    }
-}
-
 // MARK: - One lineup
 
 // The DataTemplate for each game: hero portrait with its crown and hero power
 // on the left, the final board on the right, separated by a hairline. The row
 // carries a 1pt bottom border and a top/bottom inner shadow (a vertical
 // gradient from 32-alpha black at both edges to transparent at 10%/90%).
-@available(macOS 10.15, *)
 private struct InspirationLineupRow: View {
     @ObservedObject var game: BattlegroundsInspirationGameViewModel
     @ObservedObject var viewModel: BattlegroundsInspirationViewModel
@@ -333,7 +310,6 @@ private struct InspirationLineupRow: View {
 // The control wraps that canvas in a `Viewbox Width="110" Height="110"`, and
 // the Inspiration panel scales it a further 0.75 via a LayoutTransform - so it
 // lands at 82.5pt on screen.
-@available(macOS 10.15, *)
 private struct InspirationHeroPowerView: View {
     let card: Card?
     let cost: Int?

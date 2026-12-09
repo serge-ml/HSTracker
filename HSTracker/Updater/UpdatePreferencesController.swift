@@ -4,15 +4,14 @@
 //
 
 import AppKit
-@preconcurrency import Preferences
 
 @MainActor
 final class UpdatePreferencesController:
     PreferencePaneController,
-    @preconcurrency PreferencePane {
-    var preferencePaneIdentifier = Preferences.PaneIdentifier.updates
+    PreferencePane {
+    var preferencePaneIdentifier = PreferencePaneIdentifier.updates
     var preferencePaneTitle = "Updates"
-    var toolbarItemIcon =
+    var preferencePaneIcon =
         NSImage(named: "settings-general") ??
         NSImage(size: NSSize(width: 32, height: 32))
 
@@ -189,6 +188,6 @@ final class UpdatePreferencesController:
     }
 }
 
-extension Preferences.PaneIdentifier {
+extension PreferencePaneIdentifier {
     static let updates = Self("updates")
 }

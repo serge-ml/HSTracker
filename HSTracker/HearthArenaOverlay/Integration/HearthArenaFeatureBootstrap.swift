@@ -43,7 +43,7 @@ final class HearthArenaFeatureBootstrap {
         }
         started = true
 
-        watcher.onChoicesChanged = { [weak self] _, args in
+        watcher.onHearthArenaChoicesChanged = { [weak self] _, args in
             self?.handleChoicesChanged(args)
         }
         watcher.onDeckEditChanged = { [weak self] _, args in
@@ -89,7 +89,7 @@ final class HearthArenaFeatureBootstrap {
         }
     }
 
-    private func handleChoicesChanged(_ args: ChoicesChangedEventArgs) {
+    private func handleChoicesChanged(_ args: HearthArenaChoicesChangedEventArgs) {
         do {
             let offer = try adapter.makeOffer(from: args)
             DispatchQueue.main.async { [weak self] in

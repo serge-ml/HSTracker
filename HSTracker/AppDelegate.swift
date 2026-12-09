@@ -9,9 +9,9 @@
 import AppKit
 import SwiftyBeaver
 let logger = SwiftyBeaver.self
-import Preferences
 import AppMover
 import Mixpanel
+import Security
 
 import OAuthSwift
 
@@ -39,24 +39,36 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSUserNotificationCenterDele
     var triggers: [NSObjectProtocol] = []
     
     lazy var preferences: PreferencesWindowController = {
-        let panes: [PreferencePane] = [
-            GeneralPreferences(nibName: "GeneralPreferences", bundle: nil),
-            GamePreferences(nibName: "GamePreferences", bundle: nil),
-            TrackersPreferences(nibName: "TrackersPreferences", bundle: nil),
-            HSReplayPreferences(nibName: "HSReplayPreferences", bundle: nil),
-            PlayerTrackersPreferences(nibName: "PlayerTrackersPreferences", bundle: nil),
-            OpponentTrackersPreferences(nibName: "OpponentTrackersPreferences", bundle: nil),
-            TheOutfinderPreferences(nibName: "TheOutfinderPreferences", bundle: nil),
-            BattlegroundsPreferences(nibName: "BattlegroundsPreferences", bundle: nil),
-            MercenariesPreferences(nibName: "MercenariesPreferences", bundle: nil),
-            HearthArenaPreferencesController(),
-            HSReplayArenaPreferencesController(),
-            UpdatePreferencesController(),
-            ImportingPreferences(nibName: "ImportingPreferences", bundle: nil)
-        ]
-        // Each pane fixes its own width (see PreferencePaneController), so the window keeps a
-        // constant width across panes and only its height adapts.
-        return PreferencesWindowController(preferencePanes: panes, style: .toolbarItems, animated: true)
+        // The two sections follow HDT's options menu, which also files the game modes' panes
+        // under its overlay options.
+        PreferencesWindowController(groups: [
+            PreferencePaneGroup(title: String.localizedString("Options_Tracker_Header", comment: ""), panes: [
+                GeneralPreferences(nibName: "GeneralPreferences", bundle: nil),
+                GamePreferences(nibName: "GamePreferences", bundle: nil),
+                HSReplayPreferences(nibName: "HSReplayPreferences", bundle: nil),
+                UpdatePreferencesController(),
+                ImportingPreferences(nibName: "ImportingPreferences", bundle: nil)
+            ]),
+            PreferencePaneGroup(title: String.localizedString("Options_Overlay_Header", comment: ""), panes: [
+                TrackersPreferences(nibName: "TrackersPreferences", bundle: nil),
+                // Built in code, so they have no nib to name - see OverlayLayoutPreferences,
+                // RelatedCardsPreferences and CountersPreferences.
+                OverlayLayoutPreferences(),
+                PlayerTrackersPreferences(nibName: "PlayerTrackersPreferences", bundle: nil),
+                OpponentTrackersPreferences(nibName: "OpponentTrackersPreferences", bundle: nil),
+                // Next to the Opponent pane, whose "Show related cards" checkbox gates the list
+                // this one configures.
+                RelatedCardsPreferences(),
+                TheOutfinderPreferences(nibName: "TheOutfinderPreferences", bundle: nil),
+                // After The OutFinder, where HDT lists its Counters page among the overlay options.
+                CountersPreferences(),
+                BattlegroundsPreferences(nibName: "BattlegroundsPreferences", bundle: nil),
+                ArenaPreferences(nibName: "ArenaPreferences", bundle: nil),
+                HearthArenaPreferencesController(),
+                HSReplayArenaPreferencesController(),
+                MercenariesPreferences(nibName: "MercenariesPreferences", bundle: nil)
+            ])
+        ])
     }()
     
     func applicationWillFinishLaunching(_ notification: Notification) {
@@ -92,6 +104,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSUserNotificationCenterDele
         }
         AppDelegate.migrateLegacyBundleIdPreferences()
         HearthArenaPreferencesMigrator.runIfNeeded()
+        AppDelegate.migrateSessionMinionTypesPreference()
         
         // warn user about memory reading
         if Settings.showMemoryReadingWarning {
@@ -138,17 +151,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSUserNotificationCenterDele
         if refresh {
             logger.debug("OAuth token is expired, renewing")
             
-            HSReplayAPI.oauthswift.renewAccessToken(withRefreshToken: credential.oauthRefreshToken, completionHandler: { result in
-                switch result {
-                case .success(let (credential, _, parameters)):
-                    logger.debug("HSReplay: Refreshed OAuthToken")
-                    Settings.hsReplayOAuthToken =  credential.oauthToken
-                    Settings.hsReplayOAuthRefreshToken = credential.oauthRefreshToken
-                    Settings.hsReplayOAuthTokenExpiration = credential.oauthTokenExpiresAt
-                    Settings.hsReplayOAuthScope = parameters["scope"] as? String
-                    HSReplayAPI.updateOAuthCredential()
-                    HSReplayAPI.getAccount().done { result in
-                        switch result {
+            OAuthTokenRefresher.refresh { success in
+                if success {
+                    Task { @MainActor in
+                        switch await HSReplayAPI.getAccount() {
                         case .failed:
                             logger.error("Failed to retrieve account data")
                         case .success(account: let data):
@@ -159,16 +165,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSUserNotificationCenterDele
                             }
                             logger.info("Successfully retrieved account data: Username: \(data.username), battletag: \(data.battletag)")
                         }
-                    }.catch { error in
-                        logger.error(error)
                     }
-                case .failure(let error):
-                    logger.error(error)
                 }
-            })
+            }
         } else {
-            _ = HSReplayAPI.getAccount().done { result in
-                switch result {
+            Task { @MainActor in
+                switch await HSReplayAPI.getAccount() {
                 case .failed:
                     logger.error("Failed to retrieve account data")
                 case .success(account: let data):
@@ -258,6 +260,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSUserNotificationCenterDele
         defaults.synchronize()
     }
 
+    /// Carries the old single-choice minion types preference over to the pair of
+    /// independent settings the session panel now uses, once.
+    ///
+    /// HSTracker used to show one minion types list and a radio pair picking
+    /// whether it held the available or the banned types. HDT has two separate
+    /// sections with a checkbox each, and the SwiftUI session panel follows it -
+    /// so whichever list the user had selected becomes the one section that
+    /// starts out enabled.
+    static func migrateSessionMinionTypesPreference() {
+        guard !Settings.migratedSessionMinionTypes else {
+            return
+        }
+        let showedBanned = Settings.showMinionTypes == 0
+        Settings.showMinionsAvailable = !showedBanned
+        Settings.showMinionsBanned = showedBanned
+        Settings.migratedSessionMinionTypes = true
+    }
+
+    static let isTelemetryEnabled = false
+
     func applicationWillTerminate(_ notification: Notification) {
         coreManager?.stopTracking()
         if appWillRestart {
@@ -339,26 +361,31 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSUserNotificationCenterDele
             
             self.operationQueue = OperationQueue()
             self.operationQueue.addOperations(operations, waitUntilFinished: true)
+                        // remove any old feed URL to fix users not getting notified of updates
+            UserDefaults.standard.removeObject(forKey: "SUFeedURL")
+            // the Tavern Pinning panel expansion used to be saved on every toggle
+            UserDefaults.standard.removeObject(forKey: "tavern_markers_panel_expanded")
             
+            DispatchQueue.main.async {
+                self.completeSetup()
+            }
+
 #if !HSTTEST
-            if MonoHelper.load() {
-                MonoHelper.initialize()
+            // Bob's Buddy is only needed in Battlegrounds combat, and the mono runtime takes
+            // several seconds to start, so the trackers come up without waiting for it.
+            // BobsBuddyInvoker stays unavailable until MonoHelper.isReady.
+            DispatchQueue.global(qos: .userInitiated).async {
+                MonoHelper.start()
 #if DEBUG
                 // Developer smoke test only. It runs a full 1000 iteration, 4 thread
                 // simulation, which is not something a shipping build should do on
                 // every launch (Sentry HSTRACKER-2XX).
-                DispatchQueue.global().async(qos: .userInitiated) {
+                if MonoHelper.isReady {
                     MonoHelper.testSimulation()
                 }
 #endif
-            } else {
-                logger.error("Failed to load BobsBuddy")
             }
 #endif
-
-            DispatchQueue.main.async {
-                self.completeSetup()
-            }
         }
     }
     
@@ -426,6 +453,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSUserNotificationCenterDele
             coreManager?.game.set(activeDeckId: activeDeck, autoDetected: false)
         }
         
+#if !HSTTEST
+        CardDataUpdater.shared.start()
+#endif
         splashscreen?.close()
         splashscreen = nil
     }
@@ -655,7 +685,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSUserNotificationCenterDele
         UpdateController.shared.checkForUpdates(sender)
     }
     
-    func openPreferences(pane: Preferences.PaneIdentifier) {
+    func openPreferences(pane: PreferencePaneIdentifier) {
         preferences.show(preferencePane: pane)
     }
     
@@ -669,15 +699,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSUserNotificationCenterDele
                                         comment: "")
         if let game = coreManager?.game {
             if Settings.windowsLocked {
-                game.windowManager.playerActiveEffectsOverlay.forceHideExampleEffects()
-                game.windowManager.playerActiveEffectsOverlay.updateGrid()
-                
-                game.windowManager.playerCountersOverlay.forceHideExampleCounters()
+                game.windowManager.rootOverlay?.viewModel.playerActiveEffects.forceHideExampleEffects()
+                game.windowManager.rootOverlay?.viewModel.opponentActiveEffects.forceHideExampleEffects()
+                game.windowManager.rootOverlay?.viewModel.playerCounters.forceHideExampleCounters()
+                game.windowManager.rootOverlay?.viewModel.opponentCounters.forceHideExampleCounters()
             } else {
-                game.windowManager.playerActiveEffectsOverlay.forceShowExampleEffects(true)
-                game.windowManager.playerActiveEffectsOverlay.updateGrid()
-                
-                game.windowManager.playerCountersOverlay.forceShowExampleCounters()
+                // Both sides, as HDT's UnlockUi does - otherwise the opponent's
+                // blocks have nothing to drag unless the game happens to be
+                // showing them.
+                game.windowManager.rootOverlay?.viewModel.playerActiveEffects.forceShowExampleEffects()
+                game.windowManager.rootOverlay?.viewModel.opponentActiveEffects.forceShowExampleEffects()
+                game.windowManager.rootOverlay?.viewModel.playerCounters.forceShowExampleCounters()
+                game.windowManager.rootOverlay?.viewModel.opponentCounters.forceShowExampleCounters()
             }
         }
     }
@@ -691,9 +724,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSUserNotificationCenterDele
         windowMove?.showWindow(self)
     }
     #endif
-    
-    @IBAction func closeWindow(_ sender: AnyObject) {
-    }
     
     @IBAction func openLogDirectory(_ sender: AnyObject) {
         NSWorkspace.shared.activateFileViewerSelecting([Paths.logs])

@@ -8,14 +8,17 @@
 
 import Foundation
 
-@available(macOS 10.15, *)
 class PlayerResourcesViewModel: ObservableObject {
     
     struct Resource: Equatable {
         var icon: String
         var value: Int
     }
-        
+
+    // Which of HDT's two PlayerResourcesWidget instances this is - the widgets
+    // are identical apart from the canvas position each is given.
+    let isPlayer: Bool
+
     private var _initialMaxHealth = 0
     private var _initialMaxMana = 0
     private var _initialMaxHandSize = 0
@@ -24,17 +27,26 @@ class PlayerResourcesViewModel: ObservableObject {
     private var _manaChanged = false
     private var _handSizeChanged = false
     private var _corpsesChanged = false
+    private var _goldChanged = false
     
     @Published var resources: [Resource] = []
-    
-    @Published var visibility = false
+
+    // HDT's Visibility on the control, driven by
+    // Game.updatePlayerResorucesWidgetVisibility the way
+    // OverlayWindow.UpdatePlayerResourcesWidgetVisibility drives it there.
+    @Published var isShown = false
     
     public var hasVisibleResources: Bool {
         return resources.count > 0
     }
     
-    init() {
-        
+    // Where the widget sits, and what dragging it while the overlay is unlocked
+    // does - HDT registers both resources widgets with _movableElements.
+    let placement: OverlayWidgetPlacement
+
+    init(isPlayer: Bool) {
+        self.isPlayer = isPlayer
+        placement = OverlayWidgetPlacement(widget: .maxResources, isPlayer: isPlayer)
     }
     
     func initialize(_ maxHealth: Int, _ maxMana: Int, _ maxHandSize: Int) {
@@ -46,13 +58,18 @@ class PlayerResourcesViewModel: ObservableObject {
         _manaChanged = false
         _handSizeChanged = false
         _corpsesChanged = false
+        _goldChanged = false
+
+        resources = []
     }
     
-    func updatePlayerResourcesWidget(_ maxHealth: Int, _ maxMana: Int, _ maxHandSize: Int, _ corpsesLeft: Int? = nil) {
+    func updatePlayerResourcesWidget(_ maxHealth: Int, _ maxMana: Int, _ maxHandSize: Int,
+                                     _ corpsesLeft: Int? = nil, _ maxGold: Int? = nil) {
         _healthChanged = _healthChanged || (maxHealth != _initialMaxHealth)
         _manaChanged = _manaChanged || (maxMana != _initialMaxMana)
         _handSizeChanged = _handSizeChanged || (maxHandSize != _initialMaxHandSize)
         _corpsesChanged = corpsesLeft != nil
+        _goldChanged = maxGold != nil
         
         var updated = [Resource]()
         
@@ -71,12 +88,15 @@ class PlayerResourcesViewModel: ObservableObject {
         if _corpsesChanged, let corpsesLeft {
             updated.append(Resource(icon: "corpses", value: corpsesLeft))
         }
+
+        if _goldChanged, let maxGold {
+            updated.append(Resource(icon: "coin-cost", value: maxGold))
+        }
         
         resources = updated
     }
 }
 
-@available(macOS 10.15, *)
 extension PlayerResourcesViewModel.Resource: Identifiable {
     var id: String {
         icon

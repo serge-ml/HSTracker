@@ -42,7 +42,7 @@ struct MirrorDeck {
     }
 }
 
-struct ChoicesChangedEventArgs {
+struct HearthArenaChoicesChangedEventArgs {
     let choices: [MirrorCard]
     let heroCardId: String
     let currentSlot: Int
@@ -171,7 +171,7 @@ enum HearthArenaAdapterSmoke {
             MirrorCard(cardId: "CARD_B")
         ]
         let offer = try adapter.makeOffer(
-            from: ChoicesChangedEventArgs(
+            from: HearthArenaChoicesChangedEventArgs(
                 choices: [
                     MirrorCard(cardId: "CARD_A"),
                     MirrorCard(cardId: "CARD_B"),
@@ -214,7 +214,7 @@ enum HearthArenaAdapterSmoke {
         )
 
         let legendaryOffer = try adapter.makeOffer(
-            from: ChoicesChangedEventArgs(
+            from: HearthArenaChoicesChangedEventArgs(
                 choices: [
                     MirrorCard(cardId: "CARD_A"),
                     MirrorCard(cardId: "CARD_B"),
@@ -301,7 +301,7 @@ enum HearthArenaAdapterSmoke {
     ) throws {
         do {
             _ = try adapter.makeOffer(
-                from: ChoicesChangedEventArgs(
+                from: HearthArenaChoicesChangedEventArgs(
                     choices: [],
                     deck: MirrorDeck(hero: "HERO_MAGE"),
                     currentSlot: 1,
@@ -316,8 +316,8 @@ enum HearthArenaAdapterSmoke {
         }
     }
 
-    private static func arguments(hero: String) -> ChoicesChangedEventArgs {
-        ChoicesChangedEventArgs(
+    private static func arguments(hero: String) -> HearthArenaChoicesChangedEventArgs {
+        HearthArenaChoicesChangedEventArgs(
             choices: [MirrorCard(cardId: "CARD_A")],
             deck: MirrorDeck(hero: hero),
             currentSlot: 1,

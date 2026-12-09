@@ -10,7 +10,6 @@ import Foundation
 
 // Mirrors HDT's BattlegroundsQuestGuideViewModel, computed once at selection
 // time - same convention as BattlegroundsHeroGuideViewModel.
-@available(macOS 10.15, *)
 struct BattlegroundsQuestGuideViewModel: Identifiable {
     let id = UUID()
     let questCard: Card
@@ -27,8 +26,7 @@ struct BattlegroundsQuestGuideViewModel: Identifiable {
 
         let availableRaces = Set(AppDelegate.instance().coreManager.game.availableRaces ?? [])
         self.favorableTribes = (questGuide?.favorable_tribes ?? []).compactMap { raceNumber -> Race? in
-            guard raceNumber >= 0, raceNumber < Race.allCases.count else { return nil }
-            let race = Race.allCases[raceNumber]
+            guard let race = Race.allCases[safeIndex: raceNumber] else { return nil }
             return availableRaces.contains(race) ? race : nil
         }
     }

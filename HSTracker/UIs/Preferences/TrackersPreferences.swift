@@ -7,14 +7,13 @@
 //
 
 import Foundation
-import Preferences
 
 class TrackersPreferences: PreferencePaneController, PreferencePane {
-    var preferencePaneIdentifier = Preferences.PaneIdentifier.trackers
+    var preferencePaneIdentifier = PreferencePaneIdentifier.trackers
     
     var preferencePaneTitle = String.localizedString("Trackers", comment: "")
     
-    var toolbarItemIcon = NSImage(named: "settings-trackers")!
+    var preferencePaneIcon = NSImage(named: "settings-trackers")!
 
     @IBOutlet var highlightCardsInHand: NSButton!
     @IBOutlet var highlightLastDrawn: NSButton!
@@ -35,6 +34,7 @@ class TrackersPreferences: PreferencePaneController, PreferencePane {
     @IBOutlet var showExperienceCounter: NSButton!
     @IBOutlet var showMulliganToast: NSButton!
     @IBOutlet var showFlavorText: NSButton!
+    @IBOutlet var showBoardEntryOrder: NSButton!
     @IBOutlet var enableMulliganGuide: NSButton!
     @IBOutlet var enableMulliganGV2: NSButton!
     @IBOutlet var showMulliganGuidePreLobby: NSButton!
@@ -71,6 +71,7 @@ class TrackersPreferences: PreferencePaneController, PreferencePane {
         showExperienceCounter.state = Settings.showExperienceCounter ? .on : .off
         showMulliganToast.state = Settings.showMulliganToast ? .on : .off
         showFlavorText.state = Settings.showFlavorText ? .on : .off
+        showBoardEntryOrder.state = Settings.showBoardEntryOrder ? .on : .off
 
         theme.selectItem(at: themes.firstIndex(of: Settings.theme) ?? 0)
         allowFullscreen.state = Settings.canJoinFullscreen ? .on : .off
@@ -101,7 +102,10 @@ class TrackersPreferences: PreferencePaneController, PreferencePane {
             }
             Settings.cardSize = size
         } else if sender == theme {
-            Settings.theme = themes[theme.indexOfSelectedItem]
+            // the action also fires on end editing, when nothing may be selected (-1)
+            let index = theme.indexOfSelectedItem
+            guard themes.indices.contains(index) else { return }
+            Settings.theme = themes[index]
         }
     }
 
@@ -139,21 +143,28 @@ class TrackersPreferences: PreferencePaneController, PreferencePane {
             Settings.showExperienceCounter = showExperienceCounter.state == .on
             let game = AppDelegate.instance().coreManager.game
             
-            if showExperienceCounter.state == .on {
-                if let mode = game.currentMode, mode == Mode.hub {
-                    game.windowManager.experiencePanel.visible = true
+            if let counter = game.windowManager.rootOverlay?.viewModel.experienceCounter {
+                if showExperienceCounter.state == .on {
+                    if let mode = game.currentMode, mode == Mode.hub {
+                        counter.show()
+                    }
+                } else {
+                    counter.hide()
                 }
-            } else {
-                game.windowManager.experiencePanel.visible = false
             }
         } else if sender == showMulliganToast {
             Settings.showMulliganToast = showMulliganToast.state == .on
         } else if sender == showFlavorText {
             Settings.showFlavorText = showFlavorText.state == .on
+        } else if sender == showBoardEntryOrder {
+            Settings.showBoardEntryOrder = showBoardEntryOrder.state == .on
         } else if sender == enableMulliganGuide {
             Settings.enableMulliganGuide = enableMulliganGuide.state == .on
             let game = AppDelegate.instance().coreManager.game
-            if enableMulliganGuide.state == .on {
+            // HDT clears on *un*check (CheckboxEnableMulliganStats_Unchecked):
+            // turning the guide off takes down whatever it left on screen, while
+            // turning it on has nothing to clear.
+            if enableMulliganGuide.state == .off {
                 game.hideMulliganGuideStats()
                 // Clear the Mulligan overlay if it's visible
                 game.player.mulliganCardStats = nil
@@ -161,10 +172,10 @@ class TrackersPreferences: PreferencePaneController, PreferencePane {
             game.updateMulliganGuidePreLobby()
         } else if sender == enableMulliganGV2 {
             Settings.enableMulliganGV2 = enableMulliganGV2.state == .on
-            if #available(macOS 10.15, *) {
+            if enableMulliganGV2.state == .off {
                 let game = AppDelegate.instance().coreManager.game
                 game.stopMulliganLivePolling()
-                game.windowManager.rootOverlay?.viewModel.mulliganGuideV2.reset()
+                game.hideMulliganGuideStats()
             }
         } else if sender == showMulliganGuidePreLobby {
             Settings.showMulliganGuidePreLobby = showMulliganGuidePreLobby.state == .on
@@ -176,6 +187,6 @@ class TrackersPreferences: PreferencePaneController, PreferencePane {
 }
 
 // MARK: - Preferences
-extension Preferences.PaneIdentifier {
+extension PreferencePaneIdentifier {
     static let trackers = Self("trackers")
 }

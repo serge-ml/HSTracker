@@ -8,7 +8,6 @@
 
 import Foundation
 
-@available(macOS 10.15, *)
 enum CompGuideListState {
     case loading, baseFeature, tier7Feature, empty, error
 }
@@ -17,7 +16,6 @@ enum CompGuideListState {
 // plain ObservableObject instead of the legacy ViewModel/getProp pattern -
 // see RootOverlayViewModel for the SwiftUI overlay convention this attaches
 // to.
-@available(macOS 10.15, *)
 final class BattlegroundsCompsGuidesViewModel: ObservableObject {
     @Published var comps: [BattlegroundsCompGuideViewModel]?
     @Published var compsByTier: [Int: [BattlegroundsCompGuideViewModel]]?
@@ -40,7 +38,19 @@ final class BattlegroundsCompsGuidesViewModel: ObservableObject {
     // landing at the same time) - mirrors HDT's SemaphoreSlim(1,1) guard.
     private let updateLock = NSLock()
 
-    @available(macOS 10.15.0, *)
+    // HDT's OnMinionPoolChanged, which re-raises each guide's CoreCards and
+    // AddonCards. These view models are structs that work out card
+    // availability when they are built, so they are rebuilt instead.
+    @MainActor
+    func onMinionPoolChanged() {
+        func rebuild(_ comp: BattlegroundsCompGuideViewModel) -> BattlegroundsCompGuideViewModel {
+            BattlegroundsCompGuideViewModel(comp.compGuide, isPreLobby: comp.isPreLobby)
+        }
+        compsByTier = compsByTier?.mapValues { $0.map(rebuild) }
+        comps = comps?.map(rebuild)
+        selectedComp = selectedComp.map(rebuild)
+    }
+
     func onMatchStart() async {
         await MainActor.run {
             if isPreLobby {
@@ -61,7 +71,6 @@ final class BattlegroundsCompsGuidesViewModel: ObservableObject {
     // HDT's OnPreLobby, called when the guides panel comes up in the
     // Battlegrounds lobby. Without this the panel had nothing to load it, so it
     // sat on `.loading` until a match started.
-    @available(macOS 10.15.0, *)
     func onPreLobby() async {
         await MainActor.run {
             isPreLobby = true
@@ -69,13 +78,7 @@ final class BattlegroundsCompsGuidesViewModel: ObservableObject {
         }
 
         updateLock.lock()
-        // No trial is activated here, so only an account that actually owns
-        // Tier7 gets the premium list.
-        if HSReplayAPI.accountData?.is_tier7 ?? false {
-            await setPremiumCompGuides(token: nil)
-        } else {
-            await setFreeCompGuides()
-        }
+        await trySetCompGuides()
         updateLock.unlock()
     }
 
@@ -106,7 +109,6 @@ final class BattlegroundsCompsGuidesViewModel: ObservableObject {
         }
     }
 
-    @available(macOS 10.15.0, *)
     func retry() async {
         let alreadyRetrying: Bool = await MainActor.run {
             if isRetrying { return true }
@@ -128,53 +130,58 @@ final class BattlegroundsCompsGuidesViewModel: ObservableObject {
         }
     }
 
-    @available(macOS 10.15.0, *)
     private func trySetCompGuides() async {
-        let userOwnsTier7 = HSReplayAPI.accountData?.is_tier7 ?? false
-        let token = Tier7Trial.token
+        if await MainActor.run(body: { isPreLobby }) {
+            // no trial is activated here, spending one before the player has
+            // even queued is not worth it
+            if HSReplayAPI.accountData?.is_tier7 ?? false {
+                // there is no minion pool before a match, so ask for the
+                // unfiltered list
+                await setPremiumCompGuides(token: nil, parameters: BattlegroundsCompGuidesParams(
+                    minion_types: [],
+                    game_language: "\(Settings.hearthstoneLanguage ?? .enUS)"
+                ))
+            } else {
+                await setFreeCompGuides()
+            }
+            return
+        }
 
-        if userOwnsTier7 || token != nil {
-            await setPremiumCompGuides(token: token)
+        if !Tier7Trial.isAvailable {
+            await setFreeCompGuides()
+            return
+        }
+
+        let races: [Race]?
+        do {
+            races = try await BattlegroundsUtils.waitForAvailableRaces()
+        } catch {
+            return
+        }
+        guard let races else {
+            logger.error("Unable to get available races")
+            await setError()
+            return
+        }
+
+        if let access = await Tier7Trial.getAccess() {
+            let game = AppDelegate.instance().coreManager.game
+            await setPremiumCompGuides(token: access.trialToken, parameters: BattlegroundsCompGuidesParams(
+                minion_types: races.compactMap { Race.allCases.firstIndex(of: $0) },
+                anomaly_dbf_id: BattlegroundsUtils.getBattlegroundsAnomalyDbfId(game: game.gameEntity),
+                deity_dbf_id: BattlegroundsUtils.getBattlegroundsDeityDbfId(game: game.gameEntity),
+                game_language: "\(Settings.hearthstoneLanguage ?? .enUS)",
+                game_type: BnetGameType.getGameType(mode: game.currentGameMode, format: game.currentFormat).rawValue
+            ))
         } else {
             await setFreeCompGuides()
         }
     }
 
-    @available(macOS 10.15.0, *)
-    private func setPremiumCompGuides(token: String?) async {
-        let game = AppDelegate.instance().coreManager.game
-        let gameLanguage = "\(Settings.hearthstoneLanguage ?? .enUS)"
-        let minionTypes: [Int]
-
-        if await MainActor.run(body: { isPreLobby }) {
-            // there is no minion pool before a match, so ask for the
-            // unfiltered list
-            minionTypes = []
-        } else {
-            // game.availableRaces reads live from a game-memory mirror and
-            // returns nil until that read settles - right at match start
-            // it's reliably nil for roughly a second, so checking it once
-            // here would error out on every first load (and only succeed on
-            // Retry, once the mirror had time to catch up). Poll briefly
-            // instead of failing on the first nil.
-            var races: [Race]?
-            for _ in 0..<10 {
-                if let r = game.availableRaces {
-                    races = r
-                    break
-                }
-                await Task.sleep(milliseconds: 300)
-            }
-            guard let races else {
-                await setError()
-                return
-            }
-            minionTypes = races.compactMap { Race.allCases.firstIndex(of: $0) }
-        }
-
+    private func setPremiumCompGuides(token: String?, parameters: BattlegroundsCompGuidesParams) async {
         let data = token != nil
-            ? await HSReplayAPI.getTier7CompGuides(token: token, gameLanguage: gameLanguage, minionTypes: minionTypes)
-            : await HSReplayAPI.getTier7CompGuides(gameLanguage: gameLanguage, minionTypes: minionTypes)
+            ? await HSReplayAPI.getTier7CompGuides(token: token, parameters: parameters)
+            : await HSReplayAPI.getTier7CompGuides(parameters: parameters)
 
         guard let data else {
             await setError()
@@ -185,16 +192,26 @@ final class BattlegroundsCompsGuidesViewModel: ObservableObject {
             // updateState prefers compsByTier, so the free list has to go
             // before it is set
             self.comps = nil
-            self.compsByTier = data.by_tier.mapValues { guides in
-                guides.sorted(by: { $0.tier_rank < $1.tier_rank })
-                    .map { BattlegroundsCompGuideViewModel($0, isPreLobby: self.isPreLobby) }
+            let compsByAdjustedTier = Dictionary(grouping: data.by_tier.values.joined()) { comp in
+                comp.adjusted_tier ?? comp.tier
+            }
+            self.compsByTier = compsByAdjustedTier.mapValues { guides in
+                // demoted comps go to the top of their adjusted tier, promoted
+                // ones to the bottom
+                guides.sorted { a, b in
+                    let tier = a.adjusted_tier ?? a.tier
+                    let signA = (a.tier - tier).signum(), signB = (b.tier - tier).signum()
+                    if signA != signB { return signA < signB }
+                    if a.tier != b.tier { return a.tier < b.tier }
+                    return a.tier_rank < b.tier_rank
+                }
+                .map { BattlegroundsCompGuideViewModel($0, isPreLobby: self.isPreLobby) }
             }
             self.hasError = false
             self.updateState()
         }
     }
 
-    @available(macOS 10.15.0, *)
     private func setFreeCompGuides() async {
         let gameLanguage = "\(Settings.hearthstoneLanguage ?? .enUS)"
 

@@ -22,7 +22,10 @@ class SceneHandler {
         transitioning = nil
     }
     
-    static func onSceneUpdate(prevMode: Mode, mode: Mode, sceneLoaded: Bool, transitioning: Bool) {
+    static func onSceneUpdate(prevMode: Mode, mode: Mode, sceneLoaded: Bool, transitioning: Bool, loadingScreenPhase: LoadingScreenPhase) {
+        // the loading screen keeps covering the loaded scene until it starts fading it in
+        let transitioning = transitioning || !(loadingScreenPhase == .invalid || loadingScreenPhase == .fadingIn)
+
         if SceneHandler.transitioning == nil || transitioning {
             onSceneTransitionStart(from: prevMode, to: mode)
             SceneHandler.transitioning = true
@@ -53,26 +56,37 @@ class SceneHandler {
             DispatchQueue.main.async {
                 game.updateMulliganGuidePreLobby()
             }
-            game.windowManager.constructedMulliganGuidePreLobby.viewModel.invlidateAllDecks()
+            game.windowManager.rootOverlay?.viewModel.mulliganGuidePreLobby.viewModel.invlidateAllDecks()
             Watchers.deckPickerWatcher.stop()
         } else if from == .bacon {
             DispatchQueue.main.async {
                 game.updateBattlegroundsSessionVisibility()
-                if #available(macOS 10.15, *) {
-                    game.updateTier7PreLobbyVisibility()
-                    game.updateBattlegroundsGuidesPreLobbyVisibility()
-                }
+                game.updateTier7PreLobbyVisibility()
+                game.updateBattlegroundsGuidesPreLobbyVisibility()
             }
             Watchers.baconWatcher.stop()
+        } else if from == .draft {
+            Watchers.arenaWatcher.stop()
+            Watchers.arenaStateWatcher.stop()
+            DispatchQueue.main.async {
+                // HDT does the same from _arenaOverlayBehavior and
+                // _arenaPreLobbyBehavior's HideCallbacks.
+                let overlay = game.windowManager.rootOverlay?.viewModel
+                overlay?.arenaPickHelper.reset()
+                overlay?.arenaPreDraft.reset()
+            }
         } else if from == .gameplay {
+            BattlegroundsUtils.cancelAvailableRacesWaits()
             game.updateBattlegroundsSessionVisibility()
             Watchers.battlegroundsTeammateBoardStateWatcher.stop()
             Watchers.battlegroundsLobbyInfoWatcher.stop()
             Watchers.baconWatcher.stop()
             Watchers.bigCardWatcher.stop()
             Watchers.discoverStateWatcher.stop()
+            Watchers.assembleStateWatcher.stop()
             Watchers.choicesWatcher.stop()
             Watchers.specialShopChoicesStateWatcher.stop()
+            Watchers.mulliganTooltipWatcher.stop()
         }
     }
     
@@ -94,24 +108,43 @@ class SceneHandler {
             
             DispatchQueue.main.async {
                 game.updateBattlegroundsSessionVisibility()
-                if #available(macOS 10.15, *) {
-                    game.updateTier7PreLobbyVisibility()
-                    game.updateBattlegroundsGuidesPreLobbyVisibility()
-                }
+                game.updateTier7PreLobbyVisibility()
+                game.updateBattlegroundsGuidesPreLobbyVisibility()
             }
             Watchers.baconWatcher.run()
+            // A season can roll over while the app is running, so the tag
+            // overrides BattlegroundsDb was built from are re-read here rather
+            // than only at launch.
+            RemoteConfig.loadBattlegroundsLiveMetaPeriod()
+        } else if to == .draft {
+            game.cacheArenaRating()
+            Watchers.arenaWatcher.run()
+            Watchers.arenaStateWatcher.run()
         } else if to == .gameplay {
             game.updateBattlegroundsSessionVisibility()
             Watchers.bigCardWatcher.run()
             Watchers.choicesWatcher.run()
             Watchers.specialShopChoicesStateWatcher.run()
             Watchers.discoverStateWatcher.run()
+            Watchers.assembleStateWatcher.run()
             Watchers.baconWatcher.run()
+            Watchers.mulliganTooltipWatcher.run()
             Watchers.playZoneWatcher.run()
         }
         
-        if from == .bacon {
-            game.windowManager.tier7PreLobby.viewModel.invalidateUserState()
+        if from == .bacon && to == .gameplay {
+            let tier7PreLobby = game.windowManager.rootOverlay?.viewModel.tier7PreLobby
+            DispatchQueue.main.async {
+                tier7PreLobby?.invalidateUserState()
+            }
+        }
+
+        if to == .draft {
+            let preDraft = game.windowManager.rootOverlay?.viewModel.arenaPreDraft
+            DispatchQueue.main.async {
+                preDraft?.invalidateUserState()
+            }
+            Task { await preDraft?.update() }
         }
     }
 }

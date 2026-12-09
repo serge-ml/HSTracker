@@ -27,7 +27,7 @@ enum ArenaChoiceAdapterError: LocalizedError {
 }
 
 final class ArenaChoiceAdapter {
-    func makeOffer(from args: ChoicesChangedEventArgs) throws -> ArenaOffer {
+    func makeOffer(from args: HearthArenaChoicesChangedEventArgs) throws -> ArenaOffer {
         let heroCardId = args.heroCardId
         guard let hero = Cards.hero(byId: heroCardId) else {
             throw ArenaChoiceAdapterError.missingHero(heroCardId)

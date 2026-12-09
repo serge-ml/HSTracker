@@ -85,6 +85,21 @@ class Database {
 
     // list of cards that are incorrectly tagged as BG
     static let battlegroundsExclusions: Set = [ "CORE_LOE_077" ]
+
+    // Multi-class Tavern Brawl heroes have no CLASS tag, only MULTIPLE_CLASSES
+    static let multiClassBrawlHeroes: [String: CardClass] = [
+        "TB_MultiClass_Hero_Lich_King": .deathknight,
+        "TB_MultiClass_Hero_Illidan": .demonhunter,
+        "TB_MultiClass_Hero_Garrosh": .warrior,
+        "TB_MultiClass_Hero_Thrall": .shaman,
+        "TB_MultiClass_Hero_Valeera": .rogue,
+        "TB_MultiClass_Hero_Uther": .paladin,
+        "TB_MultiClass_Hero_Rexxar": .hunter,
+        "TB_MultiClass_Hero_Malfurion": .druid,
+        "TB_MultiClass_Hero_Guldan": .warlock,
+        "TB_MultiClass_Hero_Jaina": .mage,
+        "TB_MultiClass_Hero_Anduin": .priest
+    ]
     
     static var battlegroundRaces = [Race]()
 
@@ -98,14 +113,18 @@ class Database {
 
     func loadDatabase(splashscreen: Splashscreen?, withLanguages langs: [Language.Hearthstone]) {
         autoreleasepool {
-            guard let file = Bundle(for: type(of: self)).url(forResource: "CardDefs",
-                                                            withExtension: "bin") else {
-                logger.error("Can't find CardDefs.bin")
-                return
-            }
-            guard let reader = CardDefsReader(url: file) else {
-                logger.error("\(file) is not a readable card database")
-                return
+            let reader: CardDefsReader
+            if let bundledVersion = CardDataUpdater.bundledVersion,
+               let cached = CardDataUpdater.shared.cachedReader(newerThan: bundledVersion) {
+                logger.info("Using cached Hearthstone card data \(cached.version)")
+                reader = cached.reader
+            } else {
+                guard let file = Bundle(for: type(of: self)).url(forResource: "CardDefs", withExtension: "bin"),
+                      let bundledReader = CardDefsReader(url: file) else {
+                    logger.error("Can't read the bundled CardDefs.bin")
+                    return
+                }
+                reader = bundledReader
             }
 
             mainLanguage = langs[0].rawValue
@@ -176,7 +195,7 @@ class Database {
         case GameTag.overload.rawValue:
             currentCard?.overload = intValue
         case GameTag.rarity.rawValue:
-            currentCard?.rarity = Rarity.allCases[intValue]
+            currentCard?.rarity = Rarity.allCases[safeIndex: intValue] ?? .invalid
         case GameTag.collectible.rawValue:
             currentCard?.collectible = intValue > 0
         case GameTag.tech_level.rawValue:
@@ -195,11 +214,11 @@ class Database {
         case GameTag.cardtype.rawValue:
             currentCard?.type = CardType(rawValue: intValue) ?? .invalid
         case GameTag.class.rawValue:
-            currentCard?.playerClass = CardClass.allCases[intValue]
+            currentCard?.playerClass = CardClass.allCases[safeIndex: intValue] ?? .invalid
         case GameTag.cardrace.rawValue:
-            let race = Race.allCases[intValue]
+            let race = Race.allCases[safeIndex: intValue] ?? .invalid
             currentCard?.race = race
-            currentCard?.races.append(Race.allCases[intValue])
+            currentCard?.races.append(race)
         case GameTag.multi_class_group.rawValue:
             currentCard?.multiClassGroup = MultiClassGroup(rawValue: intValue) ?? .invalid
         case GameTag.lettuce_cooldown_config.rawValue:
@@ -221,9 +240,10 @@ class Database {
             currentCard?.zilliaxCustomizableFunctionalModule = intValue > 0
         case GameTag.zilliax_customizable_cosmeticmodule.rawValue:
             currentCard?.zilliaxCustomizableCosmeticModule = intValue > 0
-        case 2524, 2525, 2526, 2527, 2528, 2529, 2530, 2531, 2532, 2533, 2534, 2536, 2537, 2538, 2539, 2540, 2541, 2542, 2543, 2544, 2522, 2523, 2545, 2546, 2547, 2548, 2549, 2550, 2551, 2552, 2553, 2554, 2555, 2556, 2584, 2585, 2586, 2587, 2588:
+        case 2524, 2525, 2526, 2527, 2528, 2529, 2530, 2531, 2532, 2533, 2534, 2536, 2537, 2538, 2539, 2540, 2541, 2542, 2543, 2544, 2522, 2523, 2545, 2546, 2547, 2548, 2549, 2550, 2551, 2552, 2553, 2554, 2555, 2556, 2584, 2585, 2586, 2587, 2588, 4756:
             if let race = RaceUtils.tagRaceMap[id] {
                 currentCard?.races.append(race)
+                currentCard?.raceTags.append(id)
             }
         case GameTag.is_bacon_pool_spell.rawValue:
             currentCard?.isBaconPoolSpell = intValue != 0
@@ -238,6 +258,8 @@ class Database {
             currentCard?.costFrost = intValue
         case GameTag.cost_unholy.rawValue:
             currentCard?.costUnholy = intValue
+        case GameTag.old_god.rawValue:
+            currentCard?.isOldGod = intValue > 0
         case GameTag.multiple_classes.rawValue:
             currentCard?.multipleClasses = intValue
         case GameTag.bacon_triple_upgrade_minion_id.rawValue:
@@ -248,6 +270,21 @@ class Database {
             currentCard?.isBaconBuddy = intValue == 1
         case GameTag.bacon_tripled_base_minion_id.rawValue:
             currentCard?.baconTripledBaseMinionId = intValue
+        case GameTag.only_gold_in_guide.rawValue:
+            currentCard?.onlyGoldInGuide = intValue == 1
+        case GameTag.bacon_evolution_card_id.rawValue:
+            currentCard?.baconEvolutionCardId = intValue
+        case GameTag.bacon_subset_beast.rawValue, GameTag.bacon_subset_demon.rawValue, GameTag.bacon_subset_dragon.rawValue,
+             GameTag.bacon_subset_elementals.rawValue, GameTag.bacon_subset_mech.rawValue, GameTag.bacon_subset_murloc.rawValue,
+             GameTag.bacon_subset_naga.rawValue, GameTag.bacon_subset_pirate.rawValue, GameTag.bacon_subset_quillboar.rawValue,
+             GameTag.bacon_subset_undead.rawValue, GameTag.bacon_subset_aberration.rawValue:
+            if intValue > 0, let tag = GameTag(rawValue: id), let race = BattlegroundsDb.subsetTagRaces[tag] {
+                currentCard?.baconSubsetRaces.append(race)
+            }
+        case GameTag.bacon_heropower_base_hero_id.rawValue:
+            currentCard?.baconHeroPowerBaseHeroId = intValue
+        case GameTag.hero_power.rawValue:
+            currentCard?.heroPowerDbfId = intValue
         case GameTag.kabal.rawValue, GameTag.grimy_goons.rawValue, GameTag.jade_lotus.rawValue, GameTag.protoss.rawValue, GameTag.terran.rawValue, GameTag.zerg.rawValue:
             if intValue > 0 {
                 currentCard?.faction = GameTag(rawValue: id)
@@ -298,6 +335,9 @@ class Database {
         }
         guard let card = currentCard else {
             return
+        }
+        if card.playerClass == .neutral, let heroClass = Database.multiClassBrawlHeroes[card.id] {
+            card.playerClass = heroClass
         }
         if let set = card.set {
             card.isStandard = !CardSet.wildSets.contains(set) && !CardSet.classicSets.contains(set)

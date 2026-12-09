@@ -4,15 +4,14 @@
 //
 
 import AppKit
-import Preferences
 
 final class HSReplayArenaPreferencesController:
     PreferencePaneController,
     PreferencePane
 {
-    var preferencePaneIdentifier = Preferences.PaneIdentifier.hsReplayArena
+    var preferencePaneIdentifier = PreferencePaneIdentifier.hsReplayArena
     var preferencePaneTitle = "Arena Stats"
-    var toolbarItemIcon =
+    var preferencePaneIcon =
         NSImage(named: "settings-hsreplay") ??
         NSImage(size: NSSize(width: 32, height: 32))
 
@@ -329,6 +328,6 @@ final class HSReplayArenaPreferencesController:
     }
 }
 
-extension Preferences.PaneIdentifier {
+extension PreferencePaneIdentifier {
     static let hsReplayArena = Self("hsreplay-arena")
 }

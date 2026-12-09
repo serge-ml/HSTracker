@@ -172,13 +172,13 @@ jobs:
             /usr/libexec/PlistBuddy -c "Print :SUPublicEDKey" "$plist"
           )" = "7l1tt2vHbSr03uOge75vssUgsmcVN56u12/NffbvbAw="
           test -s \
-            "$app/Contents/Resources/Resources/Cards/CardDefs.xml"
+            "$app/Contents/Resources/CardDefs.bin"
           test -s \
             "$app/Contents/Resources/Resources/Managed/BobsBuddy.dll"
           test -s \
-            "$app/Contents/Resources/Resources/Managed/arm64/System.Private.CoreLib.dll"
+            "$app/Contents/Resources/Managed/arm64/System.Private.CoreLib.dll"
           test -s \
-            "$app/Contents/Resources/Resources/Managed/x64/System.Private.CoreLib.dll"
+            "$app/Contents/Resources/Managed/x64/System.Private.CoreLib.dll"
           test -d "$app/Contents/Frameworks/Sparkle.framework"
           plutil -lint "$plist"
           plutil -lint HSTracker/HSTracker.entitlements

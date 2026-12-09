@@ -42,10 +42,13 @@ final class CoreManager: NSObject {
     /// Bumped by stopTracking() so a retry chain scheduled before the game
     /// closed does not start a reader afterwards.
     private var trackingGeneration = 0
+
+    /// The Hearthstone process the Rosetta warning was last shown for, so a
+    /// later startTracking() for the same game does not show it again.
+    private var rosettaWarningPid: pid_t?
     
     // watchers
     let game: Game
-    var toaster: Toaster!
     
     var timer = RepeatingTimer(timeInterval: 300.0)
 
@@ -61,18 +64,23 @@ final class CoreManager: NSObject {
             NotificationManager.showNotification(type: .restartRequired)
         }
         
-        let logPath = MirrorHelper.getLogSessionDir()
-        logReaderManager = LogReaderManager(logPath: logPath, coreManager: self)
-        
-        self.toaster = Toaster(windowManager: game.windowManager)
-        
-        game.windowManager.playerActiveEffectsOverlay.setActiveEffects(game.activeEffects)
-        game.windowManager.opponentActiveEffectsOverlay.setActiveEffects(game.activeEffects)
-        game.windowManager.playerCountersOverlay.setCounters(game.counterManager)
-        game.windowManager.opponentCountersOverlay.setCounters(game.counterManager)
-        game.activeEffects.effectsChanged = {
-            self.game.windowManager.playerActiveEffectsOverlay.updateVisibleEffects()
-            self.game.windowManager.opponentActiveEffectsOverlay.updateVisibleEffects()
+        // A placeholder until startTracking() creates the real one: it is never
+        // started, and its stop() is a no-op while not running. Reading the log
+        // directory here instead was the app's first mirror call whenever
+        // Hearthstone was already up, which set HearthMirror up on the main
+        // thread during launch and could hang it for a minute (Sentry
+        // HSTRACKER-MB, HSTRACKER-1Q3). With the game not running the path
+        // was already empty.
+        logReaderManager = LogReaderManager(logPath: "", coreManager: self)
+
+        game.windowManager.rootOverlay?.viewModel.playerCounters.setCounters(game.counterManager)
+        game.windowManager.rootOverlay?.viewModel.opponentCounters.setCounters(game.counterManager)
+        game.windowManager.rootOverlay?.viewModel.playerActiveEffects.setActiveEffects(game.activeEffects)
+        game.windowManager.rootOverlay?.viewModel.opponentActiveEffects.setActiveEffects(game.activeEffects)
+        game.activeEffects.effectsChanged = { [weak game] in
+            guard let viewModel = game?.windowManager.rootOverlay?.viewModel else { return }
+            viewModel.playerActiveEffects.updateVisibleEffects()
+            viewModel.opponentActiveEffects.updateVisibleEffects()
         }
         
         timer.eventHandler = {
@@ -270,53 +278,81 @@ final class CoreManager: NSObject {
             trackingStartPending = false
             return
         }
-        var retry = true
-        if CoreManager.isHearthstoneRunning() {
+        guard CoreManager.isHearthstoneRunning() else {
+            retryStartTracking(generation: generation)
+            return
+        }
 #if arch(arm64)
-            if #available(macOS 11.0, *) {
-                if let app = CoreManager.hearthstoneApp, app.executableArchitecture == NSBundleExecutableArchitectureX86_64 {
+        if #available(macOS 11.0, *) {
+            if let app = CoreManager.hearthstoneApp, app.executableArchitecture == NSBundleExecutableArchitectureX86_64 {
+                logger.error("Hearthstone is running in 'X86-64' architecture")
+                // once per game launch, and without runModal(), which would
+                // stall the main queue until it is dismissed
+                if rosettaWarningPid != app.processIdentifier {
+                    rosettaWarningPid = app.processIdentifier
                     let alert = NSAlert()
-                    logger.error("Hearthstone is running in 'X86-64' architecture")
                     alert.messageText = "Nonoptimal version of Hearthstone"
                     alert.informativeText = "HSTracker currently supports the native 'Apple Silicon' version of 'Hearthstone'.\n\nTo fix this, open your 'Applications' folder, right-click 'Hearthstone', and select 'Get Info'. Uncheck the box for 'Open using Rosetta', then restart the game."
                     alert.alertStyle = .critical
-                    alert.runModal()
-                    trackingStartPending = false
-                    return
+                    alert.showNonModal()
                 }
-            }
-#endif
-
-            let logPath = MirrorHelper.getLogSessionDir()
-            if !logPath.isEmpty {
-                logger.info("Starting log reader with path \(logPath)")
-                // Never leave the previous manager running: two of them would
-                // process every log line twice and call into the shared
-                // watchers from two threads at once.
-                self.logReaderManager.stop(eraseLogFile: false)
-                self.logReaderManager = LogReaderManager(logPath: logPath, coreManager: self)
-                self.logReaderManager.start()
                 trackingStartPending = false
-                if game.currentRegion == .unknown {
-                    game.currentRegion = Helper.getCurrentRegion()
-                }
-                retry = false
-                Watchers.sceneWatcher.run()
-                _ = HSReplayAPI.getAccount().done { result in
-                    switch result {
-                    case .success(account: let account):
-                        logger.info("Retrieved account \(account.username) - \(account.battletag)")
-                    case .failed:
-                        logger.error("Failed to retrieve account")
-                    }
-                }
+                return
             }
         }
-        if retry {
-            let time = DispatchTime.now() + .seconds(1)
-            DispatchQueue.main.asyncAfter(deadline: time) {
-                self.internalStartTracking(generation: generation)
+#endif
+
+        // The first mirror call is also what sets HearthMirror up, and that
+        // can block for as long as it likes: acquiring the task port right
+        // waits on the system authorization prompt, and task_for_pid on a game
+        // that is still launching. On the main thread that froze the app for a
+        // minute or more (Sentry HSTRACKER-MN, HSTRACKER-MB, HSTRACKER-1PX), so
+        // the log directory is read off it and the rest picks up back on main.
+        DispatchQueue.global(qos: .userInitiated).async {
+            let logPath = MirrorHelper.getLogSessionDir()
+            DispatchQueue.main.async {
+                self.finishStartTracking(generation: generation, logPath: logPath)
             }
+        }
+    }
+
+    private func finishStartTracking(generation: Int, logPath: String) {
+        // stopTracking() may have run while the mirror was being read.
+        guard generation == trackingGeneration else {
+            logger.info("Start Tracking was cancelled, not starting log readers")
+            trackingStartPending = false
+            return
+        }
+        guard !logPath.isEmpty else {
+            retryStartTracking(generation: generation)
+            return
+        }
+        logger.info("Starting log reader with path \(logPath)")
+        // Never leave the previous manager running: two of them would
+        // process every log line twice and call into the shared
+        // watchers from two threads at once.
+        self.logReaderManager.stop(eraseLogFile: false)
+        self.logReaderManager = LogReaderManager(logPath: logPath, coreManager: self)
+        self.logReaderManager.start()
+        trackingStartPending = false
+        if game.currentRegion == .unknown {
+            game.currentRegion = Helper.getCurrentRegion()
+        }
+        Watchers.sceneWatcher.run()
+        Task { @MainActor in
+            switch await HSReplayAPI.getAccount() {
+            case .success(account: let account):
+                logger.info("Retrieved account \(account.username) - \(account.battletag)")
+            case .failed:
+                logger.error("Failed to retrieve account")
+            }
+        }
+    }
+
+    private func retryStartTracking(generation: Int) {
+        let time = DispatchTime.now() + .seconds(1)
+        DispatchQueue.main.asyncAfter(deadline: time) {
+            self.internalStartTracking(generation: generation)
         }
     }
 
@@ -350,40 +386,82 @@ final class CoreManager: NSObject {
         Watchers.stop()
         MirrorHelper.destroy()
         let wm = game.windowManager
-        wm.battlegroundsHeroPicking.viewModel.reset()
-        wm.battlegroundsQuestPicking.viewModel.reset()
-        wm.battlegroundsTrinketPicking.viewModel.reset()
-        wm.constructedMulliganGuide.viewModel.reset()
-        wm.constructedMulliganGuidePreLobby.viewModel.reset()
-        if #available(macOS 10.15, *) {
-            game.stopMulliganLivePolling()
-            wm.rootOverlay?.viewModel.mulliganGuideV2.reset()
+        game.stopMulliganLivePolling()
+        wm.rootOverlay?.viewModel.battlegroundsHeroPicking.reset()
+        wm.rootOverlay?.viewModel.battlegroundsQuestPicking.reset()
+        wm.rootOverlay?.viewModel.battlegroundsTrinketPicking.reset()
+        wm.rootOverlay?.viewModel.battlegroundsHeroPowerPicking.reset()
+        wm.rootOverlay?.viewModel.mulliganGuidePreLobby.viewModel.reset()
+        wm.rootOverlay?.viewModel.mulliganGuide.reset()
+        wm.rootOverlay?.viewModel.mulliganGuideV2.reset()
+        wm.rootOverlay?.viewModel.mulliganGuideTrialsExhausted.isShown = false
+        MulliganGuideTrial.clear()
+        // HDT clears both trials side by side when Hearthstone exits
+        // (Core.cs, the "Exited game" branch). Tier7Trial was never cleared
+        // here, so a trial token - and the cached trial status behind it -
+        // outlived the game session and made every later entitlement check
+        // (`Tier7Trial.token != nil`) read as premium.
+        Tier7Trial.clear()
+        DispatchQueue.main.async {
+            wm.rootOverlay?.viewModel.battlegroundsSession.setShown(false)
             wm.rootOverlay?.viewModel.constructedMulliganPreLobbyWidget.reset()
-            wm.rootOverlay?.viewModel.mulliganGuideTrialsExhausted.isShown = false
-            MulliganGuideTrial.clear()
-            // HDT clears both trials side by side when Hearthstone exits
-            // (Core.cs, the "Exited game" branch). Tier7Trial was never cleared
-            // here, so a trial token - and the cached trial status behind it -
-            // outlived the game session and made every later entitlement check
-            // (`Tier7Trial.token != nil`) read as premium.
-            Tier7Trial.clear()
-        }
-        if wm.battlegroundsSession.visibility {
-            DispatchQueue.main.async {
-                wm.battlegroundsSession.visibility = false
-                wm.show(controller: wm.battlegroundsSession, show: false)
-            }
-        }
-        if wm.tier7PreLobby.isVisible {
-            DispatchQueue.main.async {
-                wm.tier7PreLobby.isVisible = false
-                wm.show(controller: wm.tier7PreLobby, show: false)
+            if let tier7PreLobby = wm.rootOverlay?.viewModel.tier7PreLobby, tier7PreLobby.isShown {
+                tier7PreLobby.isShown = false
+                tier7PreLobby.reset()
             }
         }
         game.updateBattlegroundsOverlays()
         game.currentRegion = .unknown
     }
-    
+
+    // MARK: - Rewind
+
+    /// A Semi-Stable Portal's Rewind took back everything since the play that
+    /// started at `playTime`. The log still has those lines, so drop them and
+    /// read the game again from its start without them. Reading from the start
+    /// is also what happens when HSTracker is launched mid-game, so the game is
+    /// reset the same way first.
+    ///
+    /// Called from the log reader's worker, which the reset has to stop and
+    /// wait for, so the reset itself runs on `queue`.
+    func handleRewind(playTime: LogDate, rewindTime: LogDate) {
+        guard rewindTime >= playTime else {
+            return
+        }
+        let reader: LogReaderManager = logReaderManager
+        reader.ignoredTimeRanges.append(playTime ... rewindTime)
+        reader.requestStop()
+
+        let generation = trackingGeneration
+        queue.async {
+            self.resetAndReprocess(reader: reader, generation: generation)
+        }
+    }
+
+    private func resetAndReprocess(reader: LogReaderManager, generation: Int) {
+        reader.stop(eraseLogFile: false)
+
+        // Keep the overlay as it is: the game is read back in a moment, and
+        // hiding everything in between would only make it flicker.
+        game.reset(updateUI: false)
+        game.clearPowerLog()
+
+        let newReader = LogReaderManager(logPath: reader.logPath, coreManager: self)
+        newReader.ignoredTimeRanges = reader.ignoredTimeRanges
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            // Hearthstone closed while the old reader was stopping.
+            guard generation == self.trackingGeneration, self.logReaderManager === reader else {
+                return
+            }
+            self.logReaderManager = newReader
+            newReader.start()
+        }
+    }
+
+    func handleGameEnd() {
+        logReaderManager.ignoredTimeRanges.removeAll()
+    }
+
     var triggers: [NSObjectProtocol] = []
 
     // MARK: - Events
@@ -672,17 +750,17 @@ final class CoreManager: NSObject {
             playerClass = DefaultDecks.DungeonRun.getUldumHeroPlayerClass(playerClass: loadout.playerClass)
         } else if isPVPDR {
             if info.heroClass.intValue != 0 {
-                playerClass = CardClass.allCases[info.heroClass.intValue]
+                playerClass = CardClass.allCases[safeIndex: info.heroClass.intValue] ?? .invalid
 
             } else if info.heroCardDbId.intValue != 0, let cc = tryGetHeroClass(dbfId: info.heroCardDbId.intValue) {
                 playerClass = cc
             } else if info.playerSelectedHeroDbId.intValue != 0, let cc = tryGetHeroClass(dbfId: info.playerSelectedHeroDbId.intValue) {
                 playerClass = cc
             } else if info.heroCardClass.intValue != 0 {
-                playerClass = CardClass.allCases[info.heroCardClass.intValue]
+                playerClass = CardClass.allCases[safeIndex: info.heroCardClass.intValue] ?? .invalid
             }
         } else {
-            playerClass = CardClass.allCases[info.heroClass.intValue != 0 ? info.heroClass.intValue : info.heroCardClass.intValue]
+            playerClass = CardClass.allCases[safeIndex: info.heroClass.intValue != 0 ? info.heroClass.intValue : info.heroCardClass.intValue] ?? .invalid
         }
         var deck = RealmHelper.getDecks()?.filter({ x in x.isActive && (!isPVPDR && x.isDungeon || isPVPDR && x.isDuels)
                                                     &&  x.playerClass == playerClass
@@ -820,7 +898,7 @@ final class CoreManager: NSObject {
         
         let ret = Deck()
         ret.name = deck.title
-        ret.heroId = CardClass.allCases[deck.clazz.intValue].defaultHeroCardId
+        ret.heroId = (CardClass.allCases[safeIndex: deck.clazz.intValue] ?? .invalid).defaultHeroCardId
         
         let tmpCards = Dictionary(grouping: deck.cards, by: { x in x }).compactMap { (key: NSNumber, value: [NSNumber]) -> RealmCard? in
             guard let card = Cards.by(dbfId: key.intValue, collectible: false) else {

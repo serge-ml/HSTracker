@@ -12,7 +12,6 @@ import Foundation
 // time (like BattlegroundsCompGuideViewModel) rather than as live-computed
 // properties - buddies-enabled/available-races are stable for the rest of
 // the match by the time a hero is actually picked.
-@available(macOS 10.15, *)
 struct BattlegroundsHeroGuideViewModel {
     let heroCard: Card
     let howToPlay: String
@@ -35,8 +34,7 @@ struct BattlegroundsHeroGuideViewModel {
 
         let availableRaces = Set(AppDelegate.instance().coreManager.game.availableRaces ?? [])
         self.favorableTribes = (heroGuide?.favorable_tribes ?? []).compactMap { raceNumber -> Race? in
-            guard raceNumber >= 0, raceNumber < Race.allCases.count else { return nil }
-            let race = Race.allCases[raceNumber]
+            guard let race = Race.allCases[safeIndex: raceNumber] else { return nil }
             return availableRaces.contains(race) ? race : nil
         }
     }

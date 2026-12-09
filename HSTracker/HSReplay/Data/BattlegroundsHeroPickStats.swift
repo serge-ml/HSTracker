@@ -11,6 +11,7 @@ import Foundation
 struct BattlegroundsHeroPickStats: Decodable {
     var data: [BattlegroundsSingleHeroPickStats]
     var toast: BattlegroundsHeroPickToast
+    var hero_pick_ref: String?
     
     struct BattlegroundsSingleHeroPickStats: Decodable {
         var hero_dbf_id: Int
@@ -19,6 +20,7 @@ struct BattlegroundsHeroPickStats: Decodable {
         var avg_placement: Double?
         var placement_distribution: [Double]?
         var first_place_comp_popularity: [BattlegroundsComposition]?
+        var armor: Int?
     }
     
     struct BattlegroundsHeroPickToast: Decodable {

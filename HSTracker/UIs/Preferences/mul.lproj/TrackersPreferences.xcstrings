@@ -5,6 +5,12 @@
       "comment" : "Class = \"NSButtonCell\"; title = \"Show experience counter\"; ObjectID = \"3i1-BX-ZbC\";",
       "extractionState" : "extracted_with_value",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erfahrungszähler anzeigen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "new",
@@ -209,6 +215,12 @@
       "comment" : "Class = \"NSButtonCell\"; title = \"Disable tracking in spectator mode\"; ObjectID = \"6n7-a6-LsZ\";",
       "extractionState" : "extracted_with_value",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tracking im Zuschauermodus deaktivieren"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "new",
@@ -278,7 +290,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "HSTracker wird während Du spielst auf alles Schreibtischen sichtbar sein"
+            "value" : "HSTracker wird, während du spielst, auf allen Schreibtischen sichtbar sein"
           }
         },
         "en" : {
@@ -805,10 +817,76 @@
         }
       }
     },
+    "bEo-Or-Btn.ibShadowedToolTip" : {
+      "comment" : "Class = \"NSButton\"; ibShadowedToolTip = \"Draws a small number under each minion and weapon. Traditional Hearthstone only.\"; ObjectID = \"bEo-Or-Btn\";",
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zeichnet eine kleine Zahl unter jeden Diener und jeder Waffe. Nur im traditionellen Hearthstone."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Draws a small number under each minion and weapon. Traditional Hearthstone only."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Desenha um número sob cada lacaio e arma. Apenas Hearthstone tradicional."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在每一个随从和武器下方显示一个小数字。仅限炉石传说传统对战。"
+          }
+        }
+      }
+    },
+    "bEo-Or-Cel.title" : {
+      "comment" : "Class = \"NSButtonCell\"; title = \"Show the order cards entered the board\"; ObjectID = \"bEo-Or-Cel\";",
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reihenfolge anzeigen, in der Karten das Spielbrett betraten"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Show the order cards entered the board"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exibir ordem de entrada dos cards no tabuleiro"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显示卡牌进入场上的顺序"
+          }
+        }
+      }
+    },
     "bku-WW-nZc.title" : {
       "comment" : "Class = \"NSButtonCell\"; title = \"Enable Mulligan Guide\"; ObjectID = \"bku-WW-nZc\";",
       "extractionState" : "extracted_with_value",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mulligan-Guide aktivieren"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "new",
@@ -1187,6 +1265,12 @@
       "comment" : "Class = \"NSButtonCell\"; title = \"Show flavor text\"; ObjectID = \"Ehf-nl-mzO\";",
       "extractionState" : "extracted_with_value",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aromatext anzeigen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "new",
@@ -1211,6 +1295,12 @@
       "comment" : "Class = \"NSButtonCell\"; title = \"Enable Mulligan G-V2\"; ObjectID = \"gV2-en-Cel\";",
       "extractionState" : "extracted_with_value",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mulligan G-V2 aktivieren"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "new",
@@ -1313,6 +1403,12 @@
       "comment" : "Class = \"NSButtonCell\"; title = \"Show constructed mulligan\"; ObjectID = \"HeE-hK-rL7\";",
       "extractionState" : "extracted_with_value",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mulligan für Gebaute Decks anzeigen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "new",
@@ -1337,6 +1433,12 @@
       "comment" : "Class = \"NSButtonCell\"; title = \"Hide all trackers when game is in background\"; ObjectID = \"HEr-xo-koe\";",
       "extractionState" : "extracted_with_value",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alle Tracker ausblenden, wenn das Spiel im Hintergrund ist"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "new",
@@ -1853,6 +1955,12 @@
       "comment" : "Class = \"NSButtonCell\"; title = \"Show availability on deck selection screen\"; ObjectID = \"OaC-wC-z3b\";",
       "extractionState" : "extracted_with_value",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verfügbarkeit im Deckauswahlbildschirm anzeigen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "new",
@@ -1961,6 +2069,12 @@
       "comment" : "Class = \"NSButtonCell\"; title = \"Show mulligan overlay at start of game\"; ObjectID = \"UXw-QE-lUP\";",
       "extractionState" : "extracted_with_value",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mulligan-Overlay bei Spielbeginn anzeigen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "new",
