@@ -25,6 +25,18 @@ final class Card {
     var collectible = false
     var cost = 0
     var flavor = ""
+
+    // HDT's Card.FormattedFlavorText, which is CleanUpText(flavor, replaceTags:
+    // false): the game's own markup characters come out, but the <b>/<i> tags
+    // deliberately stay in - the flavor text panel renders them (see
+    // OverlayFormattedText), unlike the card text, which HDT strips them from.
+    var formattedFlavorText: String {
+        flavor
+            .replacingOccurrences(of: "$", with: "")
+            .replacingOccurrences(of: "#", with: "")
+            .replacingOccurrences(of: "\\n", with: "\n")
+            .replacingOccurrences(of: "[x]", with: "")
+    }
     var health = 0
     var attack = 0
     var overload = 0
@@ -35,6 +47,8 @@ final class Card {
     var costBlood = 0
     var costFrost = 0
     var costUnholy = 0
+    // GameTag.OLD_GOD - Black Empire's Old Gods (C'Thun, N'Zoth, Y'Shaarj, Yogg-Saron).
+    var isOldGod = false
     var name = "unknown"
     var enName = ""
     var playerClass: CardClass = .neutral
@@ -44,6 +58,12 @@ final class Card {
     var enText = ""
     var race: Race = .invalid
     var races: [Race] = []
+    // The per-race marker tags the entity carries (GameTag 2522-2588), in the
+    // order they appear in the card data. HearthDb resolves a card's secondary
+    // race from these rather than from a tag of its own, so BattlegroundsDb needs
+    // the tag ids - not just the races - to tell whether a remote tag override
+    // has switched one of them off.
+    var raceTags: [Int] = []
     var type: CardType = .invalid
     var mechanics: [String] = []
     var isStandard = false
@@ -67,10 +87,27 @@ final class Card {
     var tourist = 0
     var baconTriple = false
     var baconTripleUpgradeMinionId = 0
+    // ONLY_GOLD_IN_GUIDE - a Battlegrounds minion that has no normal version to
+    // show, so a tooltip skips straight to the golden one instead of putting the
+    // two side by side.
+    var onlyGoldInGuide = false
     // BACON_BUDDY / BACON_TRIPLED_BASE_MINION_ID - BattlegroundsDb pairs them to
     // collect the base (non-golden) buddies for the Buddies card-type filter.
     var isBaconBuddy = false
     var baconTripledBaseMinionId = 0
+    // BACON_EVOLUTION_CARD_ID - a Battlegrounds card that carries a second card
+    // alongside it (an anomaly with an attached minion, an evolved trinket), so
+    // the game draws two cards where the overlay would otherwise expect one.
+    var baconEvolutionCardId = 0
+    // The BACON_SUBSET_* tags the card carries, as the races they name. The
+    // minion pool files a minion under these too when its tribe is in the lobby.
+    var baconSubsetRaces: [Race] = []
+    // BACON_HEROPOWER_BASE_HERO_ID - the hero a Battlegrounds hero power belongs
+    // to, which is how a hero guide is resolved from the hero power Hearthstone
+    // shows in its hero picking tooltip.
+    var baconHeroPowerBaseHeroId = 0
+    // HERO_POWER - the dbf id of a hero's own hero power.
+    var heroPowerDbfId = 0
     var baconCard = false
 
     // SwiftUI identity for views that load this card's render once, from
@@ -134,6 +171,10 @@ final class Card {
     
     func isDraenei() -> Bool {
         return hasRace(.draenei)
+    }
+    
+    func isAberration() -> Bool {
+        return hasRace(.aberration)
     }
     
     func isDragon() -> Bool {
@@ -276,8 +317,7 @@ final class Card {
         var cardClass = 1
         var multipleClasses = self.multipleClasses
         while multipleClasses != 0 {
-            if 1 == (multipleClasses & 1) {
-                let cardClass = CardClass.allCases[cardClass]
+            if 1 == (multipleClasses & 1), let cardClass = CardClass.allCases[safeIndex: cardClass] {
                 classes.append(cardClass)
             }
             multipleClasses >>= 1
@@ -298,7 +338,7 @@ final class Card {
         if !isTourist {
             return nil
         }
-        return CardClass.allCases[tourist]
+        return CardClass.allCases[safeIndex: tourist]
     }
     
     func getTouristVisitClass() -> CardClass? {
@@ -424,6 +464,7 @@ extension Card: NSCopying {
         copy.costBlood = self.costBlood
         copy.costFrost = self.costFrost
         copy.costUnholy = self.costUnholy
+        copy.isOldGod = self.isOldGod
         copy.name = self.name
         copy.enName = self.enName
         copy.playerClass = self.playerClass
@@ -455,11 +496,17 @@ extension Card: NSCopying {
         copy.deckListIndex = self.deckListIndex
         copy.battlegroundsSkinParentId = self.battlegroundsSkinParentId
         copy.races = self.races
+        copy.raceTags = self.raceTags
         copy.zilliaxCustomizableFunctionalModule = self.zilliaxCustomizableFunctionalModule
         copy.zilliaxCustomizableCosmeticModule = self.zilliaxCustomizableCosmeticModule
         copy.multipleClasses = self.multipleClasses
         copy.hideCostTag = self.hideCostTag
         copy.baconTripleUpgradeMinionId = self.baconTripleUpgradeMinionId
+        copy.onlyGoldInGuide = self.onlyGoldInGuide
+        copy.baconEvolutionCardId = self.baconEvolutionCardId
+        copy.baconSubsetRaces = self.baconSubsetRaces
+        copy.baconHeroPowerBaseHeroId = self.baconHeroPowerBaseHeroId
+        copy.heroPowerDbfId = self.heroPowerDbfId
         copy.faction = self.faction
         copy.spellSchool = self.spellSchool
         copy.tag4058 = self.tag4058

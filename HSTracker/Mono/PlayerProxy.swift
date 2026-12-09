@@ -27,7 +27,7 @@ class PlayerProxy: MonoHandle, MonoClassInitializer {
             PlayerProxy._setHeroIsKelThuzad = MonoHelper.getMethod(PlayerProxy._class, "SetHeroIsKelThuzad", 0)
             
             // fields
-            initializeProperties(properties: [ "Side", "HeroPowers", "Quests", "Objectives", "Trinkets", "Secrets", "Hand", "MagnanimooseSummonPoolDuos", "FriendlyMinionsDeadLastCombatCounter", "EternalKnightCounter", "EternalLegionCounter", "SanlaynScribeCounter", "MagnetizeCounter", "AncestralAutomatonCounter", "UndeadAttackBonus", "UndeadHealthBonus", "WhelpAttackBonus", "WhelpHealthBonus", "ElementalPlayCounter", "ElementalsGiveExtraAttack", "ElementalsGiveExtraHealth", "BloodGemAtkBuff", "BloodGemHealthBuff", "TavernSpellCounter", "PiratesSummonCounter", "ResourcesSpentThisGame", "BeastsSummonCounter", "BeastAttackBonus", "BeastHealthBonus", "BeetlesAtkBuff", "BeetlesHealthBuff", "BattlecryCounter", "DeathrattleCounter", "TavernSpellAtkBuff", "TavernSpellHealthBuff", "BackToBackAtk", "BackToBackHealth", "BackToBackCounter", "HauntedAtkBuff", "HauntedHealthBuff", "Health", "DamageTaken", "Tier", "HeroIsKelThuzad" ])
+            initializeProperties(properties: [ "Side", "HeroPowers", "Quests", "Objectives", "Trinkets", "Secrets", "Hand", "MagnanimooseSummonPoolDuos", "FriendlyMinionsDeadLastCombatCounter", "EternalKnightCounter", "EternalLegionCounter", "SanlaynScribeCounter", "MagnetizeCounter", "AncestralAutomatonCounter", "UndeadAttackBonus", "UndeadHealthBonus", "WhelpAttackBonus", "WhelpHealthBonus", "ElementalPlayCounter", "ElementalsGiveExtraAttack", "ElementalsGiveExtraHealth", "BloodGemAtkBuff", "BloodGemHealthBuff", "TavernSpellCounter", "PiratesSummonCounter", "ResourcesSpentThisGame", "BeastsSummonCounter", "TastyLobsterCounter", "GoldenMinionsPlayedCounter", "BeastAttackBonus", "BeastHealthBonus", "BeetlesAtkBuff", "BeetlesHealthBuff", "BattlecryCounter", "DeathrattleCounter", "DiscardCounter", "VolumizerAtkBuff", "VolumizerHealthBuff", "TavernSpellAtkBuff", "TavernSpellHealthBuff", "BackToBackAtk", "BackToBackHealth", "BackToBackCounter", "HauntedAtkBuff", "HauntedHealthBuff", "Health", "DamageTaken", "Tier", "HeroIsKelThuzad" ])
         }
     }
     
@@ -162,6 +162,12 @@ class PlayerProxy: MonoHandle, MonoClassInitializer {
     @MonoPrimitiveProperty(property: "BeastsSummonCounter", owner: PlayerProxy.self)
     var beastsSummonCounter: Int32
 
+    @MonoPrimitiveProperty(property: "TastyLobsterCounter", owner: PlayerProxy.self)
+    var tastyLobsterCounter: Int32
+
+    @MonoPrimitiveProperty(property: "GoldenMinionsPlayedCounter", owner: PlayerProxy.self)
+    var goldenMinionsPlayedCounter: Int32
+
     @MonoPrimitiveProperty(property: "BeastAttackBonus", owner: PlayerProxy.self)
     var beastAttackBonus: Int32
 
@@ -176,6 +182,15 @@ class PlayerProxy: MonoHandle, MonoClassInitializer {
     
     @MonoPrimitiveProperty(property: "DeathrattleCounter", owner: PlayerProxy.self)
     var deathrattleCounter: Int32
+
+    @MonoPrimitiveProperty(property: "DiscardCounter", owner: PlayerProxy.self)
+    var discardCounter: Int32
+    
+    @MonoPrimitiveProperty(property: "VolumizerAtkBuff", owner: PlayerProxy.self)
+    var volumizerAtkBuff: Int32
+    
+    @MonoPrimitiveProperty(property: "VolumizerHealthBuff", owner: PlayerProxy.self)
+    var volumizerHealthBuff: Int32
     
     @MonoPrimitiveProperty(property: "BeetlesHealthBuff", owner: PlayerProxy.self)
     var beetlesHealthBuff: Int32

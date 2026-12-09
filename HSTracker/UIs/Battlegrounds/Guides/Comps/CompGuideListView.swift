@@ -10,7 +10,6 @@ import SwiftUI
 
 // Mirrors HDT's CompGuideList.xaml: title + free/tier7 mode badge, then one
 // of loading/empty/error/list depending on currentState.
-@available(macOS 10.15, *)
 struct CompGuideListView: View {
     @ObservedObject var viewModel: BattlegroundsCompsGuidesViewModel
 
@@ -35,17 +34,54 @@ struct CompGuideListView: View {
         }
     }
 
+    // HDT's two mode badges, each a Border with Padding="8 4": the Tier7 one
+    // is a 12x12 Tier7Orange logo before "Tier7 Version"; the free one is
+    // "Free Version" followed by a 12x12 "?" ring, both in the same #CCCCCC,
+    // and carries the tooltip saying what a subscription would add here.
     @ViewBuilder
     private var modeBadge: some View {
         switch viewModel.currentState {
         case .tier7Feature:
-            Text("Tier 7 Mode")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(Color(hex: "#F5A623"))
+            HStack(spacing: 0) {
+                Image("tier7-logo")
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 12, height: 12)
+                    // LogoBrush="{StaticResource Tier7Orange}" - colorMultiply
+                    // for the same reason as the Inspiration button's logo.
+                    .colorMultiply(Color(hex: "#FFB00D"))
+                    .padding(.trailing, 4)
+                Text(BattlegroundsInspirationViewModel.localized("Battlegrounds_CompGuides_Tier7_Mode",
+                                                                fallback: "Tier7 Version"))
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(Color(hex: "#FFB00D"))
+                    // Margin="0,-1,0,0" on the TextBlock.
+                    .padding(.top, -1)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
         case .baseFeature, .empty, .error, .loading:
-            Text("Free")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(Color(hex: "#F5C543"))
+            HStack(spacing: 0) {
+                Text(BattlegroundsInspirationViewModel.localized("Battlegrounds_CompGuides_Free_Mode",
+                                                                fallback: "Free Version"))
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(Color(hex: "#CCCCCC"))
+                // A 12x12 Border at CornerRadius 10, i.e. a ring, around a
+                // ChunkFive "?" - Margin="4,2,0,0".
+                Text("?")
+                    .chunkFive(size: 9)
+                    .foregroundColor(Color(hex: "#CCCCCC"))
+                    .frame(width: 12, height: 12)
+                    .overlay(Circle().stroke(Color(hex: "#CCCCCC"), lineWidth: 1))
+                    .padding(.leading, 4)
+                    .padding(.top, 2)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .bgsTooltip(BattlegroundsInspirationViewModel.localized(
+                            "Battlegrounds_CompGuides_Tier7_Tooltip",
+                            fallback: "Subscribe to Tier7 to filter the guide list by minion types and see the tiers for each comp right here while playing!"),
+                        horizontalOffset: -8, verticalOffset: -8)
         }
     }
 
@@ -62,11 +98,15 @@ struct CompGuideListView: View {
             errorState
         case .baseFeature:
             if let comps = viewModel.comps {
-                rows(comps)
+                ScrollView {
+                    rows(comps)
+                }
             }
         case .tier7Feature:
             if let compsByTier = viewModel.compsByTier {
-                tieredRows(compsByTier)
+                ScrollView {
+                    tieredRows(compsByTier)
+                }
             }
         }
     }
@@ -183,7 +223,6 @@ struct CompGuideListView: View {
     }
 }
 
-@available(macOS 10.15, *)
 private struct CompGuideRow: View {
     let comp: BattlegroundsCompGuideViewModel
     let action: () -> Void
@@ -205,9 +244,10 @@ private struct CompGuideRow: View {
                     // available before the chevron.
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Spacer(minLength: 0)
-                Text("\u{203A}")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(.white.opacity(0.5))
+                CompButtonArrow()
+                    .fill(Color.white)
+                    .frame(width: 9, height: 9)
+                    .padding(.trailing, 4)
             }
             .padding(.horizontal, 10)
             .frame(height: 48)
@@ -228,5 +268,38 @@ private struct CompGuideRow: View {
         .onHover { hovering in
             isHovering = hovering
         }
+    }
+}
+
+// CompButton.xaml's arrow: a left-pointing arrow path, stretched to fill its
+// 9x9 box and mirrored to point right.
+private struct CompButtonArrow: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: 5.06055, y: 8.49219))
+        path.addLine(to: CGPoint(x: 5.18359, y: 8.36914))
+        path.addCurve(to: CGPoint(x: 5.18359, y: 8.07031), control1: CGPoint(x: 5.27148, y: 8.28125), control2: CGPoint(x: 5.27148, y: 8.1582))
+        path.addLine(to: CGPoint(x: 2.05469, y: 4.92383))
+        path.addLine(to: CGPoint(x: 8.66406, y: 4.92383))
+        path.addCurve(to: CGPoint(x: 8.875, y: 4.71289), control1: CGPoint(x: 8.76953, y: 4.92383), control2: CGPoint(x: 8.875, y: 4.83594))
+        path.addLine(to: CGPoint(x: 8.875, y: 4.53711))
+        path.addCurve(to: CGPoint(x: 8.66406, y: 4.32617), control1: CGPoint(x: 8.875, y: 4.43164), control2: CGPoint(x: 8.76953, y: 4.32617))
+        path.addLine(to: CGPoint(x: 2.05469, y: 4.32617))
+        path.addLine(to: CGPoint(x: 5.18359, y: 1.19727))
+        path.addCurve(to: CGPoint(x: 5.18359, y: 0.898438), control1: CGPoint(x: 5.27148, y: 1.10938), control2: CGPoint(x: 5.27148, y: 0.986328))
+        path.addLine(to: CGPoint(x: 5.06055, y: 0.775391))
+        path.addCurve(to: CGPoint(x: 4.76172, y: 0.775391), control1: CGPoint(x: 4.97266, y: 0.6875), control2: CGPoint(x: 4.84961, y: 0.6875))
+        path.addLine(to: CGPoint(x: 1.05273, y: 4.48438))
+        path.addCurve(to: CGPoint(x: 1.05273, y: 4.7832), control1: CGPoint(x: 0.964844, y: 4.57227), control2: CGPoint(x: 0.964844, y: 4.69531))
+        path.addLine(to: CGPoint(x: 4.76172, y: 8.49219))
+        path.addCurve(to: CGPoint(x: 5.06055, y: 8.49219), control1: CGPoint(x: 4.84961, y: 8.58008), control2: CGPoint(x: 4.97266, y: 8.58008))
+        path.closeSubpath()
+
+        // Stretch="Fill", then ScaleX="-1" about the centre.
+        let bounds = path.boundingRect
+        let transform = CGAffineTransform(translationX: rect.maxX, y: rect.minY)
+            .scaledBy(x: -rect.width / bounds.width, y: rect.height / bounds.height)
+            .translatedBy(x: -bounds.minX, y: -bounds.minY)
+        return path.applying(transform)
     }
 }

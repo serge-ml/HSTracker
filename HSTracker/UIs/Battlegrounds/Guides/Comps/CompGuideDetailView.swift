@@ -9,7 +9,6 @@
 import SwiftUI
 
 // Mirrors HDT's CompGuide.xaml.
-@available(macOS 10.15, *)
 struct CompGuideDetailView: View {
     @ObservedObject var viewModel: BattlegroundsCompsGuidesViewModel
     let comp: BattlegroundsCompGuideViewModel
@@ -27,7 +26,7 @@ struct CompGuideDetailView: View {
                     header
                     ScrollView {
                         VStack(alignment: .leading, spacing: 0) {
-                            if !comp.howToPlay.isEmpty {
+                            if comp.isTierAdjusted || !comp.howToPlay.isEmpty {
                                 howToPlaySection
                             }
                             if !comp.coreCards.isEmpty {
@@ -80,10 +79,14 @@ struct CompGuideDetailView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
+            // TextWrapping="Wrap" TextTrimming="None" on CompGuide.xaml's
+            // OutlinedTextBlock: a long comp name ("Undead - Attack Scaling")
+            // wraps onto a second line inside the 48pt header rather than
+            // being cut off with an ellipsis.
             Text(comp.compGuide.name)
                 .chunkFive(size: 13)
                 .outlinedText()
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
                 // Without this, the Text's reported ideal width comes from
                 // .outlinedText()'s internal ZStack (which stacks 9 offset
                 // copies for the outline effect) rather than negotiating
@@ -121,7 +124,8 @@ struct CompGuideDetailView: View {
 
     // BtnPinAllCompCards: a 30x30 PinIconButtonStyle button carrying a 22pt
     // pin.png, Margin="0,0,6,0", wrapped in the same BgsMinionPinningVisibility
-    // gate the browser's per-row button uses. #23272a idle, #43474a hovered,
+    // gate the browser's per-row button uses, plus PinAllCompCardsAvailable
+    // (pinning a whole comp is Tier7 only). #23272a idle, #43474a hovered,
     // and #141617 once every card in the guide is pinned.
     //
     // PinButtonIn / PinButtonUnpinned / PinButtonPinned: opacity 0->1 with a
@@ -136,7 +140,7 @@ struct CompGuideDetailView: View {
 
     @ViewBuilder
     private var pinAllButton: some View {
-        if pinning.isShown {
+        if pinning.isShown && comp.pinAllCompCardsAvailable {
             Button {
                 comp.togglePinAllCompCards(pinning)
             } label: {
@@ -198,19 +202,63 @@ struct CompGuideDetailView: View {
             .cornerRadius(3)
     }
 
+    // The adjusted-tier notice shares the How to Play section's 9pt-inset
+    // StackPanel in CompGuide.xaml, sitting above it with a 9pt bottom margin.
     private var howToPlaySection: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Text("How to Play")
-                    .chunkFive(size: 12)
-                    .outlinedText()
-                Spacer()
-                badge(text: difficultyLabel(comp.difficulty), colors: [comp.difficultyColor, comp.difficultyColor])
+        VStack(alignment: .leading, spacing: 0) {
+            if comp.isTierAdjusted {
+                tierAdjustedNotice
+                    .padding(.bottom, 9)
             }
-            // FontSize 11 / LineHeight 17 in CompGuide.xaml.
-            GuideText(text: comp.howToPlay, fontSize: 11, color: .white.opacity(0.7), lineSpacing: 6)
+            if !comp.howToPlay.isEmpty {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack {
+                        Text("How to Play")
+                            .chunkFive(size: 12)
+                            .outlinedText()
+                        Spacer()
+                        badge(text: difficultyLabel(comp.difficulty), colors: [comp.difficultyColor, comp.difficultyColor])
+                    }
+                    // FontSize 11 / LineHeight 17 in CompGuide.xaml.
+                    GuideText(text: comp.howToPlay, fontSize: 11, color: .white.opacity(0.7), lineSpacing: 6)
+                }
+            }
         }
         .padding(9)
+    }
+
+    // "Tier adjusted from [B] for this match.", with the comp's base tier as a
+    // small badge in place of {0}.
+    private var tierAdjustedNotice: some View {
+        let parts = BattlegroundsCompGuideViewModel.tierAdjustedFromParts
+        return HStack(spacing: 0) {
+            Text(verbatim: parts.prefix)
+                .font(.system(size: 10).italic())
+                .foregroundColor(.white)
+                .opacity(0.6)
+            Text(verbatim: comp.baseTierText)
+                .font(.system(size: 10, weight: .black))
+                .foregroundColor(.white)
+                .padding(.leading, 5)
+                .padding(.trailing, 5)
+                .padding(.top, 1)
+                .padding(.bottom, 2)
+                .background(LinearGradient(colors: comp.baseTierColors, startPoint: .topLeading, endPoint: .bottomTrailing))
+                .cornerRadius(2)
+                .opacity(0.8)
+                .padding(.horizontal, 4)
+            Text(verbatim: parts.suffix)
+                .font(.system(size: 10).italic())
+                .foregroundColor(.white)
+                .opacity(0.6)
+        }
+        .fixedSize()
+        .padding(.horizontal, 7)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(hex: "#1c1f22"))
+        .cornerRadius(3)
+        .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color(hex: "#4A5256"), lineWidth: 1))
     }
 
     // Plain HStack rows rather than LazyVGrid: this module's baseline is
@@ -252,6 +300,14 @@ struct CompGuideDetailView: View {
                 // the title above.
                 inspirationButton
                     .padding(.horizontal, 9)
+                    // HDT hangs the tooltip off the Border wrapping the button,
+                    // not off the button itself, so the 9pt margins are part of
+                    // its hover region and its left edge is the placement target.
+                    .bgsTooltip(comp.exampleBoardsButtonEnabled ? nil :
+                                    BattlegroundsInspirationViewModel.localized(
+                                        "Battlegrounds_CompGuide_CoreCards_Tier7_Tooltip",
+                                        fallback: "Subscribe to Tier7 to see 1st place lineups with the core cards right on this screen!"),
+                                verticalOffset: -8)
             }
         }
         // Padding="0,9,0,9" on the section Border - vertical only.
@@ -261,9 +317,9 @@ struct CompGuideDetailView: View {
         .overlay(Rectangle().frame(height: 1).foregroundColor(Color(hex: "#4A5256")), alignment: .top)
     }
 
-    // HDT's InspirationButtonStyle: bold 11pt on #F1C040 (#CCCCCC on hover) with
-    // #26200F text, CornerRadius 3, 4pt of padding on both the Button and its
-    // template Border, and a 14x14 black Tier7 logo 4pt before the label.
+    // HDT's Tier7 yellow OverlayButton: bold 11pt on #F1C040 (#CCCCCC on hover)
+    // with #26200F text, CornerRadius 3, Padding="4", and a 14x14 black Tier7
+    // logo 4pt before the label.
     //
     // Disabled - the account owns neither Tier7 nor an active trial - keeps
     // HDT's disabled trigger: background and foreground at 0.08/0.2 opacity.
@@ -282,7 +338,9 @@ struct CompGuideDetailView: View {
                     // rather than a template rendering mode - the asset is an SVG
                     // that is not marked as a template image.
                     .colorMultiply(enabled ? .black : .white)
-                    .opacity(enabled ? 1 : 0.2)
+                    // The disabled logo is #FFFFFF at 0.3, a shade brighter than
+                    // the 0.2 the disabled label uses.
+                    .opacity(enabled ? 1 : 0.3)
                     .padding(.trailing, 4)
                     .padding(.bottom, -2)
                 Text(BattlegroundsInspirationViewModel.localized("Battlegrounds_CompGuide_Inspiration_Button",
@@ -291,7 +349,11 @@ struct CompGuideDetailView: View {
                     // Only the background changes on hover in HDT.
                     .foregroundColor(enabled ? Color(hex: "#26200F") : .white.opacity(0.2))
             }
-            .padding(8)
+            .padding(4)
+            // The OverlayButton is a Border in a vertical StackPanel, so it
+            // stretches to the panel's width; only its content StackPanel is
+            // HorizontalAlignment="Center".
+            .frame(maxWidth: .infinity)
             .background(enabled
                         ? Color(hex: isInspirationHovering ? "#CCCCCC" : "#F1C040")
                         : Color.white.opacity(0.08))

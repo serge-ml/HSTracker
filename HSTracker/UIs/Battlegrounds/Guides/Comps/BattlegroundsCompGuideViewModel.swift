@@ -14,7 +14,6 @@ import SwiftUI
 // localization instead of hand-maintaining catalog entries here.
 //
 // Not ported yet: ShowExampleBoardsCommand (needs Inspiration).
-@available(macOS 10.15, *)
 struct BattlegroundsCompGuideViewModel: Identifiable {
     let compGuide: BattlegroundsCompGuide
     // HDT's _isPreLobby: this guide is being shown in the Battlegrounds
@@ -30,8 +29,13 @@ struct BattlegroundsCompGuideViewModel: Identifiable {
     let coreCards: [GuideMinion]
     let addonCards: [GuideMinion]
     let representativeCard: Card?
+    // The tier the comp is listed under: the match-adjusted one when the
+    // server sent it, otherwise the base tier.
     let tier: Int
     let tierColors: [Color]
+    let baseTier: Int
+    let baseTierColors: [Color]
+    var isTierAdjusted: Bool { tier != baseTier }
     let difficulty: Int
     let difficultyColor: Color
     let primaryTribe: Int
@@ -44,6 +48,10 @@ struct BattlegroundsCompGuideViewModel: Identifiable {
     // until the Inspiration milestone, but the gating already matches.
     var exampleBoardsButtonEnabled: Bool { Self.isTier7Enabled }
 
+    // HDT's PinAllCompCardsAvailable: pinning individual minions is free, but
+    // pinning a whole comp stays a Tier7 feature.
+    var pinAllCompCardsAvailable: Bool { Self.isTier7Enabled }
+
     // HDT's ExampleBoardsButtonVisibility: the example boards are filtered by
     // the current minion pool, which only exists during a match.
     var exampleBoardsButtonVisible: Bool { !isPreLobby }
@@ -52,6 +60,16 @@ struct BattlegroundsCompGuideViewModel: Identifiable {
     // three of them render it now: the comp list row, the comp detail header,
     // and the Tavern Pinning key-piece tooltip.
     var tierText: String { Self.tierText(tier) }
+    var baseTierText: String { Self.tierText(baseTier) }
+
+    // The base tier badge sits where {0} is in the localized string.
+    static var tierAdjustedFromParts: (prefix: String, suffix: String) {
+        let parts = String.localizedString("Battlegrounds_CompGuide_TierAdjustedFrom", comment: "")
+            .components(separatedBy: "{0}")
+        let prefix = parts[0].trimmingCharacters(in: .whitespaces)
+        let suffix = parts.count > 1 ? parts[1...].joined(separator: "{0}").trimmingCharacters(in: .whitespaces) : ""
+        return (prefix, suffix)
+    }
 
     // The list's tier group headers label a bare tier number rather than a
     // comp, hence the static form.
@@ -97,19 +115,30 @@ struct BattlegroundsCompGuideViewModel: Identifiable {
         var seen: Set<String> = []
 
         func add(dbfId: Int) {
-            guard available?.contains(dbfId) ?? true else { return }
             guard let card = Cards.by(dbfId: dbfId, collectible: false), !card.id.isEmpty else { return }
             guard seen.insert(card.id).inserted else { return }
             ids.append(card.id)
         }
 
-        compGuide.core_cards.forEach { add(dbfId: $0) }
-        compGuide.addon_cards.forEach { add(dbfId: $0) }
+        // Premium guides come with a list filtered by the server, free ones
+        // have to be collected from the guide.
+        if let minionsToPin = compGuide.minions_to_pin {
+            minionsToPin.forEach { add(dbfId: $0) }
+            return ids
+        }
+
+        func addIfAvailable(dbfId: Int) {
+            guard available?.contains(dbfId) ?? true else { return }
+            add(dbfId: dbfId)
+        }
+
+        compGuide.core_cards.forEach { addIfAvailable(dbfId: $0) }
+        compGuide.addon_cards.forEach { addIfAvailable(dbfId: $0) }
         for lines in [whenToCommitLines, commonEnablerLines, Self.howToPlayLines(howToPlay)] {
             for line in lines {
                 for segment in line {
                     if case .card(_, let dbfId) = segment, let dbfId {
-                        add(dbfId: dbfId)
+                        addIfAvailable(dbfId: dbfId)
                     }
                 }
             }
@@ -166,8 +195,10 @@ struct BattlegroundsCompGuideViewModel: Identifiable {
         coreCards = minions(compGuide.core_cards)
         addonCards = minions(compGuide.addon_cards)
         representativeCard = Cards.by(cardId: compGuide.representative_card)
-        tier = compGuide.tier
-        tierColors = Self.tierColors(compGuide.tier)
+        tier = compGuide.adjusted_tier ?? compGuide.tier
+        tierColors = Self.tierColors(tier)
+        baseTier = compGuide.tier
+        baseTierColors = Self.tierColors(compGuide.tier)
         difficulty = compGuide.difficulty
         difficultyColor = Self.difficultyColor(compGuide.difficulty)
         primaryTribe = compGuide.primary_tribe
@@ -207,28 +238,38 @@ struct BattlegroundsCompGuideViewModel: Identifiable {
     // from `areAllCompCardsPinned` on every render of every comp row, and these
     // view models are structs rebuilt from the guide list, so a per-instance
     // cache would miss constantly.
+    //
+    // The cache also remembers the database, so it is rebuilt once the match's
+    // minion pool replaces the assembled one - HDT's _availableCardIdsDb.
     private static var cachedLobbyKey: String?
+    private static var cachedLobbyDb: BattlegroundsDb?
     private static var cachedLobbyCardIds: Set<Int> = []
 
-    static func availableCardIds() -> Set<Int> {
+    // nil means every card is available, which is also the case while the
+    // lobby's races have not been read yet.
+    static func availableCardIds() -> Set<Int>? {
         let game = AppDelegate.instance().coreManager.game
+        guard let availableRaces = game.availableRaces else {
+            return nil
+        }
+        let db = BattlegroundsDbSingleton.current
         let isDuos = game.isBattlegroundsDuosMatch()
-        let key = "\(game.availableRaces?.map { $0.rawValue }.sorted() ?? [])-\(isDuos)"
-        if key == cachedLobbyKey {
+        let key = "\(availableRaces.map { $0.rawValue }.sorted())-\(isDuos)"
+        if key == cachedLobbyKey && db === cachedLobbyDb {
             return cachedLobbyCardIds
         }
-        let ids = computeAvailableCardIds(game: game, isDuos: isDuos)
+        let ids = computeAvailableCardIds(db: db, races: availableRaces, isDuos: isDuos)
         cachedLobbyKey = key
+        cachedLobbyDb = db
         cachedLobbyCardIds = ids
         return ids
     }
 
-    private static func computeAvailableCardIds(game: Game, isDuos: Bool) -> Set<Int> {
-        var races = Set(game.availableRaces ?? [])
+    private static func computeAvailableCardIds(db: BattlegroundsDb, races availableRaces: [Race], isDuos: Bool) -> Set<Int> {
+        var races = Set(availableRaces)
         races.insert(.all)
         races.insert(.invalid)
-        let cards = BattlegroundsDbSingleton.instance.getCardsByRaces(Array(races), isDuos)
-            + BattlegroundsDbSingleton.instance.getSpells(isDuos)
+        let cards = db.getCardsByRaces(Array(races), isDuos) + db.getSpells(isDuos)
         return Set(cards.map { $0.dbfId })
     }
 

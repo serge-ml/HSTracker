@@ -64,10 +64,8 @@ class Game: NSObject, PowerEventHandler {
                     self?.updateBattlegroundsOverlays()
                     self?.updateConstructedMulliganOverlays()
                     self?.updateActiveEffects()
-                    if #available(macOS 10.15, *) {
-                        self?.updateMaxResourcesWidget()
-                        self?.updateRootOverlay()
-                    }
+                    self?.updateMaxResourcesWidget()
+                    self?.updateRootOverlay()
                     self?.updateCounters()
 				})
 			} else {
@@ -75,10 +73,8 @@ class Game: NSObject, PowerEventHandler {
                 self.updateBattlegroundsOverlays()
                 self.updateConstructedMulliganOverlays()
                 self.updateActiveEffects()
-                if #available(macOS 10.15, *) {
-                    self.updateMaxResourcesWidget()
-                    self.updateRootOverlay()
-                }
+                self.updateMaxResourcesWidget()
+                self.updateRootOverlay()
                 self.updateCounters()
 			}
 		}
@@ -95,9 +91,18 @@ class Game: NSObject, PowerEventHandler {
     var _mulliganGuideParams: MulliganGuideParams?
     var _mulliganV2Params: MulliganV2Params?
 
-    // Mulligan G-V2 (HDT) is Standard Ranked/Friendly only.
+    // HDT's IsMulliganGV2BrawlOverride: the remote config can turn the V2 guide
+    // on for Tavern Brawl, which is then asked about as if it were Ranked Standard.
+    var isMulliganGV2BrawlOverride: Bool {
+        currentGameType == .gt_tavernbrawl && (RemoteConfig.data?.mulligan_gv2?.enable_tavern_brawl ?? false)
+    }
+
+    // Mulligan G-V2 (HDT) is Standard Ranked/Friendly only (plus the brawl
+    // override) - Wild and the rest fall back to the V1 guide.
     var isV2Mulligan: Bool {
-        (currentGameType == .gt_ranked || currentGameType == .gt_vs_friend)
+        isMulliganGV2BrawlOverride
+            || (currentFormatType == .ft_standard
+                && (currentGameType == .gt_ranked || currentGameType == .gt_vs_friend))
     }
 
     private var mulliganLivePollingActive = false
@@ -105,19 +110,16 @@ class Game: NSObject, PowerEventHandler {
     // ~16ms poll of the live per-card mulligan selection state (HearthMirror),
     // matching HDT's MulliganStateWatcher cadence, feeding the gauge's live
     // confidence recalculation while the player is choosing what to keep.
-    @available(macOS 10.15, *)
     func startMulliganLivePolling() {
         guard !mulliganLivePollingActive else { return }
         mulliganLivePollingActive = true
         pollMulliganLiveState()
     }
 
-    @available(macOS 10.15, *)
     func stopMulliganLivePolling() {
         mulliganLivePollingActive = false
     }
 
-    @available(macOS 10.15, *)
     private func pollMulliganLiveState() {
         guard mulliganLivePollingActive else { return }
 
@@ -134,6 +136,7 @@ class Game: NSObject, PowerEventHandler {
     let activeEffects: ActiveEffects
     let counterManager: CounterManager
     let relatedCardsManager: RelatedCardsManager
+    let arenaPackagesManager: ArenaPackagesManager
     var isBattlegroundsCombatPhase = false
     // Raw controller tag (not player/opponent side, which aren't resolved yet during CREATE_GAME) of
     // any side whose deck was half-copied from their enemy's (Azalina Soulsever).
@@ -148,23 +151,42 @@ class Game: NSObject, PowerEventHandler {
     func setHearthstoneActived(flag: Bool) {
         hearthstoneRunState.isActive = flag
         if currentMode == .bacon || isBattlegroundsMatch() {
-            if flag {
-                windowManager.tier7PreLobby.viewModel.onFocus()
+            if flag, let tier7PreLobby = windowManager.rootOverlay?.viewModel.tier7PreLobby {
+                DispatchQueue.main.async {
+                    tier7PreLobby.onFocus()
+                }
             }
             updateBattlegroundsSessionVisibility()
         }
-        if flag, #available(macOS 10.15, *) {
-            windowManager.rootOverlay?.viewModel.constructedMulliganPreLobbyWidget.onFocus()
+        if flag, let widgetVm = windowManager.rootOverlay?.viewModel.constructedMulliganPreLobbyWidget {
+            DispatchQueue.main.async {
+                widgetVm.onFocus()
+            }
         }
     }
 	
 	func setSelfActivated(flag: Bool) {
 		self.selfAppActive = flag
         self.updateTrackers()
+        if currentMode == .bacon || isBattlegroundsMatch() {
+            updateBattlegroundsSessionVisibility()
+        }
 	}
     
     func getBattlegroundsBoardStateFor(id: Int) -> BoardSnapshot? {
         return _battlegroundsBoardState?.getSnapshot(entityId: id)
+    }
+
+    func getBattlegroundsDeityFor(id: Int) -> DeitySnapshot? {
+        return _battlegroundsDeityState?.getSnapshot(entityId: id)
+    }
+
+    var battlegroundsPlayerDeity: Card? {
+        return _battlegroundsDeityState?.getPlayerDeity()
+    }
+
+    var battlegroundsGlobalOldGod: Card? {
+        return _battlegroundsDeityState?.globalOldGod
     }
     
     var gameId = ""
@@ -174,20 +196,34 @@ class Game: NSObject, PowerEventHandler {
     var minionsInPlay = SynchronizedArray<String>()
     
     var minionsInPlayByPlayer = SynchronizedDictionary<Int, SynchronizedArray<String>>()
-        
+
+    /// Board snapshot taken when Slime 'em! resolves, keyed by controller: the card ids of the
+    /// minions that side's Ectoplasm token will resummon. The tokens are created later in the
+    /// same block, by which point the board is already being destroyed, so the snapshot is
+    /// taken up front and copied onto each token as it appears.
+    var slimedMinions = SynchronizedDictionary<Int, [String]>()
+
     //We do count+1 because the friendly hero is not in setaside
     func battlegroundsHeroCount() -> Int {
         return entities.values.filter { x in x.isHero && x.isInSetAside && (x.has(tag: .bacon_hero_can_be_drafted) || x.has(tag: .bacon_skin) || x.has(tag: .player_tech_level)) }.count + 1 }
     
     func snapshotBattlegroundsBoardState() {
         _battlegroundsBoardState?.snapshotCurrentBoard()
+        _battlegroundsDeityState?.snapshotCurrentDeity()
     }
     
     var battlegroundsBuddiesEnabled: Bool {
         return gameEntity?[.bacon_buddy_enabled] ?? 0 > 0
     }
     
-    var battlegroundsLobbyInfo: MirrorBattlegroundsLobbyInfo?
+    private var _battlegroundsLobbyInfo: MirrorBattlegroundsLobbyInfo?
+
+    // Set from the BattlegroundsLobbyInfoWatcher thread and read by the log
+    // reader at game end; see battlegroundsStateLock.
+    var battlegroundsLobbyInfo: MirrorBattlegroundsLobbyInfo? {
+        get { battlegroundsStateLock.around { _battlegroundsLobbyInfo } }
+        set { battlegroundsStateLock.around { _battlegroundsLobbyInfo = newValue } }
+    }
 	
 	// MARK: - PowerEventHandler protocol
 	
@@ -208,7 +244,7 @@ class Game: NSObject, PowerEventHandler {
 	private var guiUpdateResets = false
 	private let _queue = DispatchQueue(label: "net.hearthsim.hstracker.guiupdate", attributes: [])
 	
-    private func updateAllTrackers() {
+    func updateAllTrackers() {
 		SizeHelper.hearthstoneWindow.reload()
 		
 		self.updatePlayerTracker(reset: guiUpdateResets)
@@ -220,16 +256,13 @@ class Game: NSObject, PowerEventHandler {
         self.updateBattlegroundsOverlay()
         self.updateBobsBuddyOverlay()
         self.updateTurnCounterOverlay()
-        self.updateToaster()
         self.updateExperienceOverlay()
         self.updateMercenariesTaskListButton()
         self.updateBoardOverlay()
         self.updateConstructedMulliganOverlays()
         self.updateActiveEffects()
-        if #available(macOS 10.15, *) {
-            self.updateMaxResourcesWidget()
-            self.updateRootOverlay()
-        }
+        self.updateMaxResourcesWidget()
+        self.updateRootOverlay()
         self.updateCounters()
 	}
 	
@@ -239,7 +272,16 @@ class Game: NSObject, PowerEventHandler {
             // do not show gui while spectating
             !(Settings.dontTrackWhileSpectating && self.spectator) &&
                 // do not show gui while game is in background
-                !((Settings.hideAllWhenGameInBackground || Settings.hideAllWhenGameInBackground) && !self.hearthstoneRunState.isActive)
+                isGameInForeground
+    }
+
+    /// Whether the overlay should be up as far as hideAllWhenGameInBackground is
+    /// concerned. HSTracker itself being active counts as the game being in the
+    /// foreground: a click on the overlay can activate HSTracker, which sends
+    /// Hearthstone to the background, and hiding the overlay then would take it
+    /// down out from under the click.
+    var isGameInForeground: Bool {
+        !Settings.hideAllWhenGameInBackground || hearthstoneRunState.isActive || selfAppActive
     }
     
     var shouldShowTracker: Bool {
@@ -253,13 +295,37 @@ class Game: NSObject, PowerEventHandler {
         }
     }
 	
+    /// HDT's `OverlayWindow.GetCardsFromEntityIds`: the cards behind a list of
+    /// entity ids, folded by card id with a count and sorted like any deck list.
+    private func getCardsFromEntityIds(_ entityIds: [Int]) -> [Card] {
+        var counts = [String: (card: Card, count: Int)]()
+        for id in entityIds {
+            guard let entity = entities[id] else { continue }
+            let card = entity.card
+            guard !card.id.isEmpty else { continue }
+            if let existing = counts[card.id] {
+                counts[card.id] = (existing.card, existing.count + 1)
+            } else {
+                counts[card.id] = (card, 1)
+            }
+        }
+        return counts.values.map { entry -> Card in
+            let card = entry.card.copy()
+            card.count = entry.count
+            return card
+        }.sortCardList()
+    }
+
 	@objc func updateOpponentTracker(reset: Bool = false) {
         DispatchQueue.main.async { [weak self] in
-            guard let self else {
+            guard let self, let tracker = self.windowManager.rootOverlay?.viewModel.opponentTracker else {
                 return
             }
-			
-            let tracker = self.windowManager.opponentTracker
+
+            if self.gameTime == nil {
+                return
+            }
+
             if Settings.showOpponentTracker &&
                 (!self.isBattlegroundsMatch() && !self.isMercenariesMatch() && self.currentGameType != .gt_unknown) &&
             !(Settings.dontTrackWhileSpectating && self.spectator) &&
@@ -270,13 +336,49 @@ class Game: NSObject, PowerEventHandler {
                 
                 // update cards
                 if self.gameEnded && Settings.clearTrackersOnGameEnd {
-                    tracker.update(cards: [], top: [], bottom: [], sideboards: [], relatedCards: [], reset: reset)
+                    tracker.update(cards: [], top: [], bottom: [], sideboards: [], relatedCards: [],
+                                   godfreyCards: self.getCardsFromEntityIds(self.opponent.getGodfreyCardIdsToDisplay()),
+                                   reset: reset)
                 } else {
                     let cardWithRelatedCards = relatedCardsManager.getCardsOpponentMayHave(opponent, currentGameType, currentFormatType)
                     cardWithRelatedCards.forEach({
                         $0.count = 1
                     })
-                    tracker.update(cards: self.opponent.opponentCardList, top: [], bottom: [], sideboards: [], relatedCards: cardWithRelatedCards, reset: reset)
+                    let opponentCardList = self.opponent.opponentCardList
+
+                    // Ports the arena branch of HDT's Core.UpdateOpponentCards /
+                    // OverlayWindow.UpdateOpponentCards: the package group is shown in
+                    // its own lens, and its cards are taken out of the related-cards
+                    // lens so they are not listed twice.
+                    var packageCards = [Card]()
+                    var packageLabel = ""
+                    var relatedCards = cardWithRelatedCards
+                    if isArenaMatch {
+                        let (packageKey, cards) = arenaPackagesManager.getOpponentsPackageCards(opponentCardList)
+                        packageCards = cards.filter({ card in
+                            opponentCardList.allSatisfy({ $0.id != card.id })
+                        }).sortCardList()
+                        packageCards.forEach({ $0.count = 1 })
+                        packageLabel = String(format: String.localizedString("Arena_Legendary_Group_Cards", comment: ""),
+                                              packageKey?.name ?? "")
+
+                        // On the current arena rotation only one legendary is available
+                        // per draft, so an active legendary package rules every other
+                        // legendary out of the related cards. A card the user explicitly
+                        // forced on is exempt: that is the point of forcing it.
+                        let hasLegendaryPackage = !packageCards.isEmpty
+                        relatedCards = cardWithRelatedCards.filter({ card in
+                            packageCards.allSatisfy({ $0.id != card.id })
+                                && (!(hasLegendaryPackage && card.rarity == .legendary)
+                                    || RelatedCardVisibilitySettings.instance.getOpponent(card.id) == .enabled)
+                        }).sortCardList()
+                    }
+
+                    tracker.update(cards: opponentCardList, top: [], bottom: [], sideboards: [],
+                                   relatedCards: relatedCards, packageCards: packageCards,
+                                   packageLabel: packageLabel,
+                                   godfreyCards: self.getCardsFromEntityIds(self.opponent.getGodfreyCardIdsToDisplay()),
+                                   reset: reset)
                 }
                 
                 let gameStarted = !self.isInMenu && self.entities.count >= 67
@@ -292,48 +394,32 @@ class Game: NSObject, PowerEventHandler {
                     tracker.playerName = names[0]
                 }
                 
-                tracker.graveyard = self.opponent.graveyard
+                tracker.setGraveyard(self.opponent.graveyard)
                 tracker.playerClassId = self.opponent.playerClassId
-                
-                tracker.currentFormat = self.currentFormat
-                tracker.currentGameMode = self.currentGameMode
-                tracker.matchInfo = self.matchInfo
-                
-                tracker.setWindowSizes()
-                var rect: NSRect?
-                
-                if Settings.autoPositionTrackers && self.hearthstoneRunState.isRunning {
-                    rect = SizeHelper.opponentTrackerFrame()
-                } else {
-                    rect = Settings.opponentTrackerFrame
-                    if rect == nil {
-                        let x = WindowManager.screenFrame.origin.x + 50
-                        rect = NSRect(x: x,
-                                      y: WindowManager.top + WindowManager.screenFrame.origin.y,
-                                      width: WindowManager.cardWidth,
-                                      height: WindowManager.top)
-                    }
-                }
-                tracker.hasValidFrame = true
-                self.windowManager.show(controller: tracker, show: true,
-                                        frame: rect, title: "Opponent tracker",
-                                        overlay: self.hearthstoneRunState.isActive)
-                if self.windowManager.linkOpponentDeckPanel.isShowing {
-                    self.windowManager.linkOpponentDeckPanel.show()
-                }
+
+                // The stack is a child of the overlay canvas now, so there is no
+                // window left to frame: the percentages HDT places it with are
+                // read back off the settings here, and the panel measures itself
+                // against the canvas.
+                TrackerPanelViewModel.migratePlacementIfNeeded()
+                tracker.reloadSettings()
+                tracker.isShown = true
             } else {
-                self.windowManager.show(controller: tracker, show: false)
-                self.windowManager.show(controller: self.windowManager.linkOpponentDeckPanel, show: false)
+                tracker.isShown = false
+                self.windowManager.rootOverlay?.viewModel.linkOpponentDeck.hide(true)
             }
 		}
 	}
     
     @objc func updatePlayerTracker(reset: Bool = false) {
         DispatchQueue.main.async { [weak self] in
-            guard let self else {
+            guard let self, let tracker = self.windowManager.rootOverlay?.viewModel.playerTracker else {
                 return
             }
-            let tracker = self.windowManager.playerTracker
+
+            if self.gameTime == nil {
+                return
+            }
             if Settings.showPlayerTracker &&
                 !(Settings.dontTrackWhileSpectating && self.spectator) &&
                 (!self.isBattlegroundsMatch() && !self.isMercenariesMatch() && self.currentGameType != .gt_unknown) &&
@@ -357,7 +443,10 @@ class Game: NSObject, PowerEventHandler {
                     return card
                 }
 
-                tracker.update(cards: self.player.playerCardList, top: top, bottom: bottom, sideboards: self.player.playerSideboardsDict, relatedCards: [], reset: reset)
+                tracker.update(cards: self.player.playerCardList, top: top, bottom: bottom,
+                               sideboards: self.player.playerSideboardsDict, relatedCards: [],
+                               godfreyCards: self.getCardsFromEntityIds(self.player.getGodfreyCardIdsToDisplay()),
+                               reset: reset)
                 
                 // update card counter values
                 let gameStarted = !self.isInMenu && self.entities.count >= 67
@@ -370,7 +459,7 @@ class Game: NSObject, PowerEventHandler {
                                 
                 if let currentDeck = self.currentDeck {
                     if let deck = RealmHelper.getDeck(with: currentDeck.id) {
-                        tracker.recordTrackerMessage = StatsHelper
+                        tracker.recordMessage = StatsHelper
                             .getDeckManagerRecordLabel(deck: deck,
                                                        mode: .all)
                     }
@@ -385,35 +474,13 @@ class Game: NSObject, PowerEventHandler {
                     tracker.playerClassId = playerHeroId
                 }
                 
-                tracker.graveyard = self.player.graveyard
-                
-                tracker.currentFormat = self.currentFormat 
-                tracker.currentGameMode = self.currentGameMode
-                tracker.matchInfo = self.matchInfo
-                
-                tracker.setWindowSizes()
-                
-                var rect: NSRect?
-                
-                if Settings.autoPositionTrackers && self.hearthstoneRunState.isRunning {
-                    rect = SizeHelper.playerTrackerFrame()
-                } else {
-                    rect = Settings.playerTrackerFrame
-                    if rect == nil {
-                        let x = WindowManager.screenFrame.width - WindowManager.cardWidth
-                            + WindowManager.screenFrame.origin.x
-                        rect = NSRect(x: x,
-                                      y: WindowManager.top + WindowManager.screenFrame.origin.y,
-                                      width: WindowManager.cardWidth,
-                                      height: WindowManager.top)
-                    }
-                }
-                tracker.hasValidFrame = true
-                self.windowManager.show(controller: tracker, show: true,
-                                   frame: rect, title: "Player tracker",
-                                   overlay: self.hearthstoneRunState.isActive)
+                tracker.setGraveyard(self.player.graveyard)
+
+                TrackerPanelViewModel.migratePlacementIfNeeded()
+                tracker.reloadSettings()
+                tracker.isShown = true
             } else {
-                self.windowManager.show(controller: tracker, show: false)
+                tracker.isShown = false
             }
         }
     }
@@ -423,10 +490,8 @@ class Game: NSObject, PowerEventHandler {
             guard let self else {
                 return
             }
-            if #available(macOS 10.15, *) {
-                self.windowManager.rootOverlay?.viewModel.battlegroundsTurnCounter
-                    .update(turn: turn, isShown: self.isTurnCounterVisible)
-            }
+            self.windowManager.rootOverlay?.viewModel.battlegroundsTurnCounter
+                .update(turn: turn, isShown: self.isTurnCounterVisible)
         }
     }
 
@@ -437,190 +502,107 @@ class Game: NSObject, PowerEventHandler {
         isBattlegroundsMatch() && !gameEnded && Settings.showTurnCounter && !hideBattlegroundsTurn
     }
 
+    // HDT's OverlayWindow.ShowTimers/HideTimers, which is all that is left of
+    // this now that the three timers are RootOverlay children: there is no
+    // window of their own to frame, and hideAllWhenGameInBackground is already
+    // handled once for the whole canvas in updateRootOverlay().
     func updateTurnTimer() {
         DispatchQueue.main.async { [weak self] in
             guard let self else {
                 return
             }
-            if Settings.showTimer && !self.gameEnded && self.shouldShowGUIElement && !isBattlegroundsMatch() && !isMercenariesMatch() {
-                var rect: NSRect?
-                if Settings.autoPositionTrackers {
-                    rect = SizeHelper.timerHudFrame()
-                } else {
-                    rect = Settings.timerHudFrame
-                    if rect == nil {
-                        rect = SizeHelper.timerHudFrame()
-                    }
-                }
-                if let timerHud = self.turnTimer.timerHud {
-                    timerHud.hasValidFrame = true
-                    self.windowManager.show(controller: timerHud, show: true, frame: rect, title: nil, overlay: self.hearthstoneRunState.isActive)
-                }
-            } else {
-                if let timerHud = self.turnTimer.timerHud {
-                    self.windowManager.show(controller: timerHud, show: false)
-                }
-            }
-            
+            self.windowManager.rootOverlay?.viewModel.turnTimer.isShown =
+                Settings.showTimer && !self.gameEnded && self.shouldShowGUIElement
+                && !self.isBattlegroundsMatch() && !self.isMercenariesMatch()
         }
     }
     
     func updateSecretTracker(cards: [Card]) {
-        self.windowManager.secretTracker.set(cards: cards)
-        self.updateSecretTracker()
+        DispatchQueue.main.async { [weak self] in
+            self?.windowManager.rootOverlay?.viewModel.secretsPanel.set(cards: cards)
+            self?.updateSecretTracker()
+        }
     }
     
+    // The secret helper lives on the RootOverlay canvas now, so there is no
+    // window of its own left to frame - HDT places SecretsContainer from
+    // Config.SecretsTop / SecretsLeft and sizes it from SecretsPanelHeight, which
+    // is what SecretsPanelView reads.
     func updateSecretTracker() {
         DispatchQueue.main.async { [weak self] in
-            guard let self else {
+            guard let self, let panel = self.windowManager.rootOverlay?.viewModel.secretsPanel else {
                 return
             }
-            
-            let tracker = self.windowManager.secretTracker
-            
-            if Settings.showSecretHelper && !self.gameEnded &&
-                ((Settings.hideAllWhenGameInBackground && self.hearthstoneRunState.isActive)
-                    || !Settings.hideAllWhenGameInBackground) && !isBattlegroundsMatch() {
-                if tracker.cardCount() > 0 {
-                    tracker.setWindowSizes()
-                    let rect = SizeHelper.secretTrackerFrame(height: tracker.frameHeight)
-                    tracker.contentViewController?.preferredContentSize = rect.size
-                    self.windowManager.show(controller: tracker, show: true,
-                                            frame: rect,
-                                            title: nil, overlay: self.hearthstoneRunState.isActive)
-                } else {
-                    self.windowManager.show(controller: tracker, show: false)
-                }
-            } else {
-                self.windowManager.show(controller: tracker, show: false)
-            }
+
+            panel.reloadSettings()
+            panel.isShown = Settings.showSecretHelper && !self.gameEnded &&
+                self.isGameInForeground && !isBattlegroundsMatch()
         }
     }
     
+    // The active effects live on the RootOverlay canvas, so there is no window
+    // of their own left to frame, show or hide: a side with nothing to show
+    // renders nothing, and hideAllWhenGameInBackground is already handled once
+    // for the whole canvas in updateRootOverlay().
     func updateActiveEffects() {
         DispatchQueue.main.async { [self] in
-            let hsActive = hearthstoneRunState.isActive
+            guard let viewModel = windowManager.rootOverlay?.viewModel else { return }
 
             if isInMenu || !isMulliganDone() || isBattlegroundsMatch() {
-                windowManager.playerActiveEffectsOverlay.visibility = false
-                windowManager.opponentActiveEffectsOverlay.visibility = false
+                viewModel.playerActiveEffects.isShown = false
+                viewModel.opponentActiveEffects.isShown = false
             } else {
-                windowManager.playerActiveEffectsOverlay.visibility = Settings.showPlayerActiveEffects
-                windowManager.opponentActiveEffectsOverlay.visibility = Settings.showOpponentActiveEffects
+                viewModel.playerActiveEffects.isShown = Settings.showPlayerActiveEffects
+                viewModel.opponentActiveEffects.isShown = Settings.showOpponentActiveEffects
             }
-            
-            if windowManager.playerActiveEffectsOverlay.visibility && windowManager.playerActiveEffectsOverlay.visibleEffects.count > 0 {
-                if (Settings.hideAllWhenGameInBackground && hsActive) || !Settings.hideAllWhenGameInBackground {
-                    windowManager.show(controller: windowManager.playerActiveEffectsOverlay, show: true, frame: SizeHelper.playerActiveEffectsFrame(), overlay: true)
-                    windowManager.playerActiveEffectsOverlay.updateGrid()
-                } else {
-                    windowManager.show(controller: windowManager.playerActiveEffectsOverlay, show: false)
-                }
-            }
-
-            if windowManager.opponentActiveEffectsOverlay.visibility && windowManager.opponentActiveEffectsOverlay.visibleEffects.count > 0 {
-                if (Settings.hideAllWhenGameInBackground && hsActive) || !Settings.hideAllWhenGameInBackground {
-                    windowManager.show(controller: windowManager.opponentActiveEffectsOverlay, show: true, frame: SizeHelper.opponentActiveEffectsFrame(), overlay: true)
-                    windowManager.opponentActiveEffectsOverlay.updateGrid()
-                } else {
-                    windowManager.show(controller: windowManager.opponentActiveEffectsOverlay, show: false)
-                }
-            }
-
         }
     }
     
+    // The counters live on the RootOverlay canvas, so there is no window of
+    // their own left to frame, show or hide: a side with nothing to show
+    // renders nothing, and hideAllWhenGameInBackground is already handled once
+    // for the whole canvas in updateRootOverlay().
     func updateCounters() {
         DispatchQueue.main.async { [self] in
-            let hsActive = hearthstoneRunState.isActive
+            guard let viewModel = windowManager.rootOverlay?.viewModel else { return }
 
             if isInMenu || !isMulliganDone() || !shouldShowTracker {
-                windowManager.playerCountersOverlay.visibility = false
-                windowManager.opponentCountersOverlay.visibility = false
+                viewModel.playerCounters.isShown = false
+                viewModel.opponentCounters.isShown = false
             } else {
-                windowManager.playerCountersOverlay.visibility = Settings.showPlayerCounters
-                windowManager.opponentCountersOverlay.visibility = Settings.showOpponentCounters
+                viewModel.playerCounters.isShown = Settings.showPlayerCounters
+                viewModel.opponentCounters.isShown = Settings.showOpponentCounters
             }
-            
-            if windowManager.playerCountersOverlay.visibility && windowManager.playerCountersOverlay.visibleCounters.count > 0 {
-                if (Settings.hideAllWhenGameInBackground && hsActive) || !Settings.hideAllWhenGameInBackground {
-                    windowManager.show(controller: windowManager.playerCountersOverlay, show: true, frame: SizeHelper.playerCountersFrame(), overlay: true)
-                    if windowManager.playerCountersOverlay.needsUpdate() {
-                        DispatchQueue.main.async {
-                            self.windowManager.playerCountersOverlay.update()
-                        }
-                    }
-                } else {
-                    windowManager.show(controller: windowManager.playerCountersOverlay, show: false)
-                }
-            }
+        }
+    }
 
-            if windowManager.opponentCountersOverlay.visibility && windowManager.opponentCountersOverlay.visibleCounters.count > 0 {
-                if (Settings.hideAllWhenGameInBackground && hsActive) || !Settings.hideAllWhenGameInBackground {
-                    windowManager.show(controller: windowManager.opponentCountersOverlay, show: true, frame: SizeHelper.opponentCountersFrame(), overlay: true)
-                    if windowManager.opponentCountersOverlay.needsUpdate() {
-                        DispatchQueue.main.async {
-                            self.windowManager.opponentCountersOverlay.update()
-                        }
-                    }
-                } else {
-                    windowManager.show(controller: windowManager.opponentCountersOverlay, show: false)
-                }
-            }
-
+    // The player's counters are a RootOverlay child rather than a window of
+    // their own, so refreshing them is a view-model call - wrapped here because
+    // the callers are not themselves gated on the SwiftUI baseline.
+    func updatePlayerCounters() {
+        DispatchQueue.main.async {
+            self.windowManager.rootOverlay?.viewModel.playerCounters.updateVisibleCounters()
         }
     }
     
+    // Both mulligan guides and the pre-lobby badges live on the RootOverlay
+    // canvas now, so there is no window of their own left to frame, show or
+    // hide. Only the pre-lobby's own setting gate is left; the
+    // hideAllWhenGameInBackground rule is already handled once for the whole
+    // canvas in updateRootOverlay().
     func updateConstructedMulliganOverlays() {
         DispatchQueue.main.async {
-            let hsActive = self.hearthstoneRunState.isActive
-            
-            if self.windowManager.constructedMulliganGuide.viewModel.visibility {
-                if (Settings.hideAllWhenGameInBackground && hsActive) || !Settings.hideAllWhenGameInBackground {
-                    self.windowManager.show(controller: self.windowManager.constructedMulliganGuide, show: true, frame: SizeHelper.hearthstoneWindow.frame, overlay: true)
-                    DispatchQueue.main.async {
-                        self.windowManager.constructedMulliganGuide.updateScaling()
-                    }
-                } else {
-                    self.windowManager.show(controller: self.windowManager.constructedMulliganGuide, show: false)
-                }
-            }
-
-            if self.windowManager.constructedMulliganGuidePreLobby.isVisible {
-                if ((Settings.hideAllWhenGameInBackground && hsActive) || !Settings.hideAllWhenGameInBackground) && Settings.showMulliganGuidePreLobby {
-                    self.windowManager.show(controller: self.windowManager.constructedMulliganGuidePreLobby, show: true, frame: SizeHelper.constructedMulliganGuidePreLobbyFrame(), overlay: true)
-                    DispatchQueue.main.async {
-                        self.windowManager.constructedMulliganGuidePreLobby.updateScaling()
-                    }
-                } else {
-                    self.windowManager.show(controller: self.windowManager.constructedMulliganGuidePreLobby, show: false)
-                }
-            } else {
-                self.windowManager.show(controller: self.windowManager.constructedMulliganGuidePreLobby, show: false)
-            }
+            self.windowManager.rootOverlay?.viewModel.mulliganGuidePreLobby.applyVisibility()
         }
     }
     
-    @available(macOS 10.15, *)
+    // The resources widgets live on the RootOverlay canvas, so there is no
+    // window of their own left to frame, show or hide: a side with nothing to
+    // show renders nothing, and hideAllWhenGameInBackground is already handled
+    // once for the whole canvas in updateRootOverlay().
     func updateMaxResourcesWidget() {
         DispatchQueue.main.async { [self] in
             updatePlayerResorucesWidgetVisibility()
-            let hsActive = hearthstoneRunState.isActive
-
-            if let win =  windowManager.playerPlayerResourcesOverlay {
-                if ((Settings.hideAllWhenGameInBackground && hsActive) || !Settings.hideAllWhenGameInBackground) && win.viewModel.visibility && shouldShowTracker {
-                    windowManager.show(controller: win, show: true, frame: SizeHelper.playerMaxResourcesFrame(), overlay: true)
-                } else {
-                    windowManager.show(controller: win, show: false)
-                }
-            }
-            if let win =  windowManager.opponentPlayerResourcesOverlay {
-                if ((Settings.hideAllWhenGameInBackground && hsActive) || !Settings.hideAllWhenGameInBackground) && win.viewModel.visibility && shouldShowTracker {
-                    windowManager.show(controller: win, show: true, frame: SizeHelper.opponentMaxResourcesFrame(), overlay: true)
-                } else {
-                    windowManager.show(controller: win, show: false)
-                }
-            }
         }
     }
 
@@ -640,13 +622,10 @@ class Game: NSObject, PowerEventHandler {
     // this just avoids the hidden->visible transition that was glitching.
     private var rootOverlayLastFullscreenState: Bool?
 
-    @available(macOS 10.15, *)
     func updateRootOverlay() {
         DispatchQueue.main.async { [self] in
             guard let win = windowManager.rootOverlay else { return }
-            let hsActive = hearthstoneRunState.isActive
-
-            if (Settings.hideAllWhenGameInBackground && hsActive) || !Settings.hideAllWhenGameInBackground {
+            if isGameInForeground {
                 let frame = SizeHelper.overHearthstoneFrame()
                 let isFullscreen = SizeHelper.hearthstoneWindow.isFullscreen()
                 let fullscreenChanged = rootOverlayLastFullscreenState != nil && rootOverlayLastFullscreenState != isFullscreen
@@ -676,71 +655,16 @@ class Game: NSObject, PowerEventHandler {
 
     func updateBattlegroundsOverlays() {
         DispatchQueue.main.async {
-            let hsActive = self.hearthstoneRunState.isActive
-            
-            if self.windowManager.battlegroundsSession.visibility {
-                if (Settings.hideAllWhenGameInBackground && hsActive) || !Settings.hideAllWhenGameInBackground {
-                    var rect = SizeHelper.battlegroundsSessionFrame()
-                    if !Settings.autoPositionTrackers {
-                        if let savedRect = Settings.battlegroundsSessionFrame {
-                            rect = savedRect
-                        }
-                    }
-
-                    self.windowManager.show(controller: self.windowManager.battlegroundsSession, show: true, frame: rect, overlay: true)
-                    self.windowManager.battlegroundsSession.updateScaling()
-                } else {
-                    self.windowManager.show(controller: self.windowManager.battlegroundsSession, show: false)
-                }
-            }
-            if self.windowManager.tier7PreLobby.isVisible {
-                if (Settings.hideAllWhenGameInBackground && hsActive) || !Settings.hideAllWhenGameInBackground {
-                    self.windowManager.show(controller: self.windowManager.tier7PreLobby, show: true, frame: SizeHelper.tier7PreLobbyFrame(), overlay: true)
-                } else {
-                    self.windowManager.show(controller: self.windowManager.tier7PreLobby, show: false)
-                }
-            } else if self.windowManager.tier7PreLobby.window?.isVisible ?? false {
-                self.windowManager.show(controller: self.windowManager.tier7PreLobby, show: false)
-            }
-            
-            if self.windowManager.battlegroundsHeroPicking.viewModel.visibility {
-                if (Settings.hideAllWhenGameInBackground && hsActive) || !Settings.hideAllWhenGameInBackground {
-                    self.windowManager.show(controller: self.windowManager.battlegroundsHeroPicking, show: true, frame: SizeHelper.hearthstoneWindow.frame, overlay: true)
-                    DispatchQueue.main.async {
-                        self.windowManager.battlegroundsHeroPicking.updateScaling()
-                    }
-                } else {
-                    self.windowManager.show(controller: self.windowManager.battlegroundsHeroPicking, show: false)
-                }
-            }
-            
-            if self.windowManager.battlegroundsQuestPicking.viewModel.visibility {
-                if (Settings.hideAllWhenGameInBackground && hsActive) || !Settings.hideAllWhenGameInBackground {
-                    self.windowManager.show(controller: self.windowManager.battlegroundsQuestPicking, show: true, frame: SizeHelper.hearthstoneWindow.frame, overlay: true)
-                    DispatchQueue.main.async {
-                        self.windowManager.battlegroundsQuestPicking.updateScaling()
-                    }
-                } else {
-                    self.windowManager.show(controller: self.windowManager.battlegroundsQuestPicking, show: false)
-                }
-            }
-
-            if self.windowManager.battlegroundsTrinketPicking.viewModel.visibility {
-                if (Settings.hideAllWhenGameInBackground && hsActive) || !Settings.hideAllWhenGameInBackground {
-                    self.windowManager.show(controller: self.windowManager.battlegroundsTrinketPicking, show: true, frame: SizeHelper.hearthstoneWindow.frame, overlay: true)
-                    DispatchQueue.main.async {
-                        self.windowManager.battlegroundsTrinketPicking.updateScaling()
-                    }
-                } else {
-                    self.windowManager.show(controller: self.windowManager.battlegroundsTrinketPicking, show: false)
-                }
-            }
+            // Every Battlegrounds overlay is a RootOverlay child now, and
+            // unlike the AppKit windows they replaced none of them needs a
+            // frame or a window level from here: Game.updateRootOverlay hides
+            // the whole canvas when Hearthstone goes to the background. Only
+            // the session panel has visibility rules of its own to re-run.
+            self.updateBattlegroundsSessionVisibility()
         }
     }
     
     func updateBattlegroundsOverlay() {
-        let rect = SizeHelper.battlegroundsOverlayFrame()
-
         DispatchQueue.main.async {
             let isBG = self.isBattlegroundsMatch() && !self.gameEnded
 
@@ -748,14 +672,12 @@ class Game: NSObject, PowerEventHandler {
             // from its body, which gave SwiftUI nothing to invalidate on - see
             // BattlegroundsGuidesTabsViewModel.isInMatch. Pushed outside the isBG
             // branch below precisely so the false edge lands too.
-            if #available(macOS 10.15, *) {
-                self.windowManager.rootOverlay?.viewModel.battlegroundsGuidesTabs.setInMatch(isBG)
-            }
+            self.windowManager.rootOverlay?.viewModel.battlegroundsGuidesTabs.setInMatch(isBG)
 
             // HDT refreshes the minion browser's lobby state from ShowBgsTopBar,
             // which this is the analogue of. The available races are not readable
             // from the mirror yet at gameStart, so they have to be picked up here.
-            if #available(macOS 10.15, *), isBG {
+            if isBG {
                 // The real match takes over the same panel the pre-lobby was
                 // showing - HDT's LeaveBgsGuidesPreLobby, called from this
                 // function's HDT analogue (ShowBgsTopBar).
@@ -771,77 +693,70 @@ class Game: NSObject, PowerEventHandler {
             // Tavern Pinning panel has to be taken down when a match ends
             // however it ended, not only on the handleEndGame path. Its own
             // predicate carries the match term - see updateVisibility().
-            if #available(macOS 10.15, *) {
-                self.windowManager.rootOverlay?.viewModel.battlegroundsMinionPinning.updateVisibility()
-            }
+            self.windowManager.rootOverlay?.viewModel.battlegroundsMinionPinning.updateVisibility()
 
-            if isBG && ((Settings.hideAllWhenGameInBackground && self.hearthstoneRunState.isActive)
-                    || !Settings.hideAllWhenGameInBackground) {
-                
-                self.windowManager.show(controller: self.windowManager.battlegroundsOverlay, show: true, frame: rect, title: nil, overlay: true)
-            } else {
-                self.windowManager.show(controller: self.windowManager.battlegroundsOverlay, show: false)
-            }
         }
-    }
-    
-    func updateToaster() {
-        let rect = SizeHelper.toastFrame()
-
-        DispatchQueue.main.async {
-            if self.windowManager.toastWindowController.displayed {
-                self.windowManager.show(controller: self.windowManager.toastWindowController, show: true, frame: rect, title: nil, overlay: true)
-            } else {
-                self.windowManager.show(controller: self.windowManager.toastWindowController, show: false)
-            }
-        }
-
     }
     
     func updateTurnCounterOverlay() {
         DispatchQueue.main.async {
-            if #available(macOS 10.15, *) {
-                self.windowManager.rootOverlay?.viewModel.battlegroundsTurnCounter
-                    .update(turn: self.turnNumber(), isShown: self.isTurnCounterVisible)
-            }
+            self.windowManager.rootOverlay?.viewModel.battlegroundsTurnCounter
+                .update(turn: self.turnNumber(), isShown: self.isTurnCounterVisible)
         }
     }
 
     func updateBobsBuddyOverlay() {
-        let rect = SizeHelper.bobsPanelOverlayFrame()
-
         DispatchQueue.main.async {
             // The game type outlives the match, and the two signals for leaving it (the scene and the
             // log) do not arrive in a fixed order, so the match is over as soon as either one says so.
             // A scene we cannot read is not one of them, or a stalled watcher would keep the panel down.
             let leftViaScene = SceneHandler.scene != nil && SceneHandler.scene != .gameplay
             let isBG = self.isBattlegroundsMatch() && !self.isInMenu && !leftViaScene && !self.gameEnded
-            if isBG && Settings.showBobsBuddy &&
-                ((Settings.hideAllWhenGameInBackground && self.hearthstoneRunState.isActive)
-                    || !Settings.hideAllWhenGameInBackground) && !self.hideBobsBuddy {
-                self.windowManager.show(controller: self.windowManager.bobsBuddyPanel, show: true, frame: rect, title: nil, overlay: true)
-            } else {
-                self.windowManager.show(controller: self.windowManager.bobsBuddyPanel, show: false)
-            }
+            let show = isBG && Settings.showBobsBuddy &&
+                self.isGameInForeground && !self.hideBobsBuddy
+            self.windowManager.rootOverlay?.viewModel.bobsBuddy.isShown = show
         }
     }
     
+    // The experience counter is a RootOverlay child now, so there is no window
+    // of its own left to frame, show or hide: only HDT's
+    // ShowExperienceCounter/HideExperienceCounter gating is left, and
+    // hideAllWhenGameInBackground is already handled once for the whole canvas
+    // in updateRootOverlay().
     func updateExperienceOverlay() {
-        let rect = SizeHelper.experienceOverlayFrame()
-        
         DispatchQueue.main.async {
-            let experiencePanel = self.windowManager.experiencePanel
-            if Settings.showExperienceCounter && experiencePanel.visible && ((Settings.hideAllWhenGameInBackground && self.hearthstoneRunState.isActive) || !Settings.hideAllWhenGameInBackground) {
-                self.windowManager.show(controller: experiencePanel, show: true, frame: rect, title: nil, overlay: true)
-            } else {
-                self.windowManager.show(controller: experiencePanel, show: false)
-            }
+            guard let counter = self.windowManager.rootOverlay?.viewModel.experienceCounter else { return }
+            counter.isShown = Settings.showExperienceCounter && counter.visible
         }
     }
     
+    // OverlayWindow's ExperienceFadeDelay and LevelResetDelay, in seconds.
     static let experienceFadeDelay = 6.0
+    static let levelResetDelay = 0.5
     
+    // The waits below are plain sleeps where HDT awaits, so they need a thread
+    // that can afford to sit still: one level-up holds the method for six and a
+    // half seconds, and the mode wait above them has no bound at all. The
+    // experience watcher calls in from inside its own tick, which would stop it
+    // polling for that whole time, so the work moves here instead. HDT has no
+    // equivalent - it starts ExperienceChangedAsync with .Forget() and awaits.
+    //
+    // Serial, so two level-ups arriving back to back animate the bar one after
+    // the other rather than both at once.
+    private let experienceQueue = DispatchQueue(label: "net.hearthsim.hstracker.experience", attributes: [])
+
+    // OverlayWindow.ExperienceChangedAsync.
     func experienceChangedAsync(experience: Int, experienceNeeded: Int, level: Int, levelChange: Int, animate: Bool) {
+        experienceQueue.async { [weak self] in
+            self?.runExperienceChanged(experience: experience,
+                                       experienceNeeded: experienceNeeded,
+                                       level: level,
+                                       levelChange: levelChange,
+                                       animate: animate)
+        }
+    }
+
+    private func runExperienceChanged(experience: Int, experienceNeeded: Int, level: Int, levelChange: Int, animate: Bool) {
         let currentMode = self.currentMode ?? .invalid
         let previousMode = self.previousMode ?? .invalid
         
@@ -851,196 +766,282 @@ class Game: NSObject, PowerEventHandler {
             Thread.sleep(forTimeInterval: 0.500)
         }
         logger.debug("Showing experience counter now")
-        let experienceCounter = windowManager.experiencePanel.experienceTracker
-        experienceCounter.xpDisplay = "\(experience)/\(experienceNeeded)"
-        experienceCounter.levelDisplay = "\(level+1)"
-        experienceCounter.xpPercentage = (Double(experience) / Double(experienceNeeded))
-        if animate {
-            DispatchQueue.main.async {
-                experienceCounter.needsDisplay = true
-                self.windowManager.experiencePanel.visible = true
-                self.updateExperienceOverlay()
-                self.guiNeedsUpdate = true
-            }
-            Thread.sleep(forTimeInterval: Game.experienceFadeDelay)
-        } else {
-            DispatchQueue.main.async {
-                experienceCounter.needsDisplay = true
-                
-            }
+
+        let percentage = Double(experience) / Double(experienceNeeded)
+
+        onExperienceCounter { counter in
+            counter.xpDisplay = "\(experience)/\(experienceNeeded)"
+            counter.levelDisplay = "\(level+1)"
         }
-        if currentMode != Mode.hub {
-            windowManager.experiencePanel.visible = false
+
+        if animate {
+            onExperienceCounter { counter in
+                counter.beginAnimating()
+                counter.show()
+            }
+            updateExperienceOverlay()
+            guiNeedsUpdate = true
+
+            // One pass per level gained: run the bar to full, hold it there,
+            // empty it, and start the next level. Then the real fraction.
+            for _ in 0 ..< max(levelChange, 0) {
+                onExperienceCounter { $0.changeFill(1, instant: false) }
+                Thread.sleep(forTimeInterval: Game.experienceFadeDelay)
+                onExperienceCounter { $0.resetFill() }
+                Thread.sleep(forTimeInterval: Game.levelResetDelay)
+            }
+            onExperienceCounter { $0.changeFill(percentage, instant: false) }
+            Thread.sleep(forTimeInterval: Game.experienceFadeDelay)
+            onExperienceCounter { $0.endAnimating() }
+        } else {
+            onExperienceCounter { $0.changeFill(percentage, instant: true) }
+        }
+
+        // Read again rather than reusing the mode captured above: the animation
+        // above can have held this method for half a minute, which is exactly
+        // when the player has left the hub in the meantime.
+        if self.currentMode != Mode.hub {
+            onExperienceCounter { $0.hide() }
             guiNeedsUpdate = true
         }
     }
 
+    // The counter lives on the RootOverlay canvas, so every read and write goes
+    // through the main queue.
+    private func onExperienceCounter(_ body: @escaping (ExperienceCounterViewModel) -> Void) {
+        DispatchQueue.main.async {
+            guard let counter = self.windowManager.rootOverlay?.viewModel.experienceCounter else { return }
+            body(counter)
+        }
+    }
+
+    // The opponent hand markers are RootOverlay children now, so there is no
+    // window of their own left to frame: this decides whether they are on screen
+    // and pushes the hand they describe.
     func updateCardHud() {
         DispatchQueue.main.async { [weak self] in
-            guard let self else {
+            guard let self,
+                  let markers = self.windowManager.rootOverlay?.viewModel.opponentHandMarkers else {
                 return
             }
-            
-            let tracker = self.windowManager.cardHudContainer
-            
             if Settings.showCardHuds && self.shouldShowGUIElement && !self.gameEnded && !self.isBattlegroundsMatch() {
-                tracker.update(entities: self.opponent.hand,
-                               cardCount: self.opponent.handCount, game: self)
-                self.windowManager.show(controller: tracker, show: true,
-                     frame: SizeHelper.cardHudContainerFrame(), title: nil,
-                     overlay: self.hearthstoneRunState.isActive)
+                markers.isShown = true
+                markers.update(hand: self.opponent.hand,
+                               handCount: self.opponent.handCount, game: self)
             } else {
-                self.windowManager.show(controller: tracker, show: false)
+                markers.hide()
             }
         }
     }
     
+    // The two attack icons live on the RootOverlay canvas now, so there is no
+    // window of their own left to frame, show or hide. What remains is HDT's
+    // OverlayWindow.UpdateIcons: each icon's visibility, and - when at least one
+    // of them is up - the damage it reads off the board.
     func updateBoardStateTrackers() {
         DispatchQueue.main.async {
-            // board damage
+            guard let viewModel = self.windowManager.rootOverlay?.viewModel else { return }
+
+            let visible = self.shouldShowGUIElement && !self.gameEnded
+                && self.currentGameMode != .battlegrounds && self.currentGameMode != .mercenaries
+                && self.isMulliganDone()
+            let showPlayer = Settings.playerBoardDamage && visible
+            let showOpponent = Settings.opponentBoardDamage && visible
+
+            viewModel.playerBoardAttack.isShown = showPlayer
+            viewModel.opponentBoardAttack.isShown = showOpponent
+
+            // HDT only builds the BoardState when one of the two icons is
+            // actually on screen, and so does this.
+            guard showPlayer || showOpponent else { return }
+
             let board = BoardState(game: self)
-            
-            let playerBoardDamage = self.windowManager.playerBoardDamage
-            let opponentBoardDamage = self.windowManager.opponentBoardDamage
-            
-            var rect: NSRect?
-            
-            if Settings.playerBoardDamage && self.shouldShowGUIElement && (self.currentGameMode != .battlegrounds && self.currentGameMode != .mercenaries) && self.isMulliganDone() {
-                if !self.gameEnded {
-                    var heroPowerDmg = 0
-                    if let heroPower = board.player.heroPower, self.player.currentMana >= heroPower.cost {
-                        heroPowerDmg = heroPower.damage
 
-                        // Garrison Commander = hero power * 2
-                        if board.player.cards.first(where: { $0.cardId == "AT_080"}) != nil {
-                            heroPowerDmg *= 2
-                        }
+            if showPlayer {
+                var heroPowerDmg = 0
+                if let heroPower = board.player.heroPower, self.player.currentMana >= heroPower.cost {
+                    heroPowerDmg = heroPower.damage
+
+                    // Garrison Commander = hero power * 2
+                    if board.player.cards.first(where: { $0.cardId == "AT_080"}) != nil {
+                        heroPowerDmg *= 2
                     }
-                    playerBoardDamage.update(attack: board.player.hasInfiniteDamage ? Int.max : board.player.damage + heroPowerDmg)
-                    if Settings.autoPositionTrackers {
-                        rect = SizeHelper.playerBoardDamageFrame()
-                    } else {
-                        rect = Settings.playerBoardDamageFrame
-                        if rect == nil {
-                            rect = SizeHelper.playerBoardDamageFrame()
-                        }
-                    }
-                    playerBoardDamage.hasValidFrame = true
-                    self.windowManager.show(controller: playerBoardDamage, show: true,
-                         frame: rect, title: nil, overlay: self.hearthstoneRunState.isActive)
-                } else {
-                    self.windowManager.show(controller: playerBoardDamage, show: false)
                 }
-            } else {
-                self.windowManager.show(controller: playerBoardDamage, show: false)
+                viewModel.playerBoardAttack.update(damage: board.player.damage + heroPowerDmg,
+                                                   hasInfiniteDamage: board.player.hasInfiniteDamage)
             }
-            
-            if Settings.opponentBoardDamage && self.shouldShowGUIElement && (self.currentGameMode != .battlegrounds && self.currentGameMode != .mercenaries) && self.isMulliganDone() {
-                if !self.gameEnded {
-                    var heroPowerDmg = 0
-                    if let heroPower = board.opponent.heroPower {
-                        heroPowerDmg = heroPower.damage
 
-                        // Garrison Commander = hero power * 2
-                        if board.opponent.cards.first(where: { $0.cardId == "AT_080"}) != nil {
-                            heroPowerDmg *= 2
-                        }
+            if showOpponent {
+                var heroPowerDmg = 0
+                if let heroPower = board.opponent.heroPower {
+                    heroPowerDmg = heroPower.damage
+
+                    // Garrison Commander = hero power * 2
+                    if board.opponent.cards.first(where: { $0.cardId == "AT_080"}) != nil {
+                        heroPowerDmg *= 2
                     }
-                    opponentBoardDamage.update(attack: board.opponent.hasInfiniteDamage ? Int.max : board.opponent.damage + heroPowerDmg)
-                    if Settings.autoPositionTrackers {
-                        rect = SizeHelper.opponentBoardDamageFrame()
-                    } else {
-                        rect = Settings.opponentBoardDamageFrame
-                        if rect == nil {
-                            rect = SizeHelper.opponentBoardDamageFrame()
-                        }
-                    }
-                    opponentBoardDamage.hasValidFrame = true
-                    self.windowManager.show(controller: opponentBoardDamage, show: true,
-                         frame: SizeHelper.opponentBoardDamageFrame(), title: nil,
-                         overlay: self.hearthstoneRunState.isActive)
-                } else {
-                    self.windowManager.show(controller: opponentBoardDamage, show: false)
                 }
-            } else {
-                self.windowManager.show(controller: opponentBoardDamage, show: false)
+                viewModel.opponentBoardAttack.update(damage: board.opponent.damage + heroPowerDmg,
+                                                     hasInfiniteDamage: board.opponent.hasInfiniteDamage)
             }
         }
     }
 	
+    // The board hover slots and the Mercenaries ability strips are RootOverlay
+    // children now, so there are no windows left to frame: this decides whether
+    // they are on screen and pushes the board state they draw from. The gate is
+    // the one the two panels already used, kept as it was.
     func updateBoardOverlay() {
         DispatchQueue.main.async {
-            let oppTracker = self.windowManager.opponentBoardOverlay
-            let playerTracker = self.windowManager.playerBoardOverlay
-
-            let show = (!self.isMercenariesMatch() && Settings.showFlavorText) || (self.isMercenariesMatch())
-            if !self.isInMenu && show || (self.isMulliganDone() || self.isMercenariesMatch()) && !self.gameEnded && ((Settings.hideAllWhenGameInBackground && self.hearthstoneRunState.isActive) || !Settings.hideAllWhenGameInBackground) {
-                self.windowManager.show(controller: oppTracker, show: true, frame: SizeHelper.opponentBoardOverlay(), title: nil, overlay: self.hearthstoneRunState.isActive)
-                oppTracker.updateBoardState(player: self.opponent)
-                self.windowManager.show(controller: playerTracker, show: true, frame: SizeHelper.playerBoardOverlay(), title: nil, overlay: self.hearthstoneRunState.isActive)
-                playerTracker.updateBoardState(player: self.player)
-            } else {
-                self.windowManager.show(controller: oppTracker, show: false)
-                self.windowManager.show(controller: playerTracker, show: false)
+            guard let board = self.windowManager.rootOverlay?.viewModel.boardOverlay else {
+                return
             }
+            let show = (!self.isMercenariesMatch() && Settings.showFlavorText) || (self.isMercenariesMatch())
+            if !self.isInMenu && show || (self.isMulliganDone() || self.isMercenariesMatch()) && !self.gameEnded && self.isGameInForeground {
+                board.isShown = true
+                // OverlayWindow.IsGameOver, which collapses every slot
+                // rather than hiding the grids.
+                let isGameOver = self.isInMenu || self.gameEnded
+                board.update(player: self.player, opponent: self.opponent, isGameOver: isGameOver)
+            } else {
+                board.isShown = false
+                board.clearAbilities()
+            }
+            self.updateBoardEntryOrder()
+        }
+    }
+
+    // The board entry order part of HDT's OverlayWindow.UpdateBoardState,
+    // which runs after every log batch whatever the board grids' own gate.
+    // Main thread only.
+    private func updateBoardEntryOrder() {
+        guard let boardOrder = windowManager.rootOverlay?.viewModel.boardEntryOrder else {
+            return
+        }
+        // Player.board walks every entity, so it is only done while there is a
+        // weapon badge to draw; with the setting off the view model just
+        // clears itself.
+        let wanted = Settings.showBoardEntryOrder && isTraditionalHearthstoneMatch
+        boardOrder.onBoardStateUpdated(playerWeapon: wanted ? player.board.first { $0.isWeapon } : nil,
+                                       opponentWeapon: wanted ? opponent.board.first { $0.isWeapon } : nil,
+                                       game: self,
+                                       isContentVisible: isBoardEntryOrderContentVisible)
+    }
+
+    // OverlayWindow.IsContentVisible: the overlay is hidden while Hearthstone
+    // is in the background, if the user asked for that.
+    private var isBoardEntryOrderContentVisible: Bool {
+        isGameInForeground
+    }
+
+    // HDT's OverlayWindow.OnPlayZoneStateChanged, fed by the PlayZoneWatcher
+    // off the main thread.
+    func onPlayZoneStateChanged(_ args: BoardStateArgs) {
+        DispatchQueue.main.async {
+            self.windowManager.rootOverlay?.viewModel.boardEntryOrder
+                .onPlayZoneStateChanged(args, game: self,
+                                        isContentVisible: self.isBoardEntryOrderContentVisible)
         }
     }
 	
+    // The Mercenaries tasks button and its list are RootOverlay children now,
+    // so there are no windows left to frame: this only decides whether the
+    // button is on screen, which is HDT's
+    // ShowMercenariesTasksButton/HideMercenariesTasksButton pair. Hiding the
+    // button hides the list with it, as HideMercenariesTasksButton does.
     func updateMercenariesTaskListButton() {
         DispatchQueue.main.async {
-          let merc = self.windowManager.mercenariesTaskListButton
-            if Settings.showMercsTasks && merc.visible && ((Settings.hideAllWhenGameInBackground && self.hearthstoneRunState.isActive) || !Settings.hideAllWhenGameInBackground) {
-                let rect = SizeHelper.mercenariesTaskListButton()
-                self.windowManager.show(controller: merc, show: true, frame: rect, title: nil, overlay: true)
-            } else {
-                self.windowManager.show(controller: self.windowManager.mercenariesTaskListView, show: false)
-                self.windowManager.show(controller: merc, show: false)
+            guard let tasks = self.windowManager.rootOverlay?.viewModel.mercenariesTasks else {
+                return
             }
+            // OverlayWindow.MercenariesButtonOffset reads this live off the
+            // game to keep the button clear of Hearthstone's "Back" button.
+            tasks.isInMenu = self.isInMenu
+            let show = Settings.showMercsTasks && tasks.isRequested
+                && self.isGameInForeground
+            tasks.isButtonShown = show
+            if !show {
+                tasks.isListShown = false
+            }
+        }
+    }
+
+    // What LoadingScreenHandler used to set on the button controller itself:
+    // whether the Mercenaries scenes want the button at all, before the
+    // settings and background gates updateMercenariesTaskListButton applies.
+    func setMercenariesTasksRequested(_ requested: Bool, gameNoticeVisible: Bool = false) {
+        DispatchQueue.main.async {
+            guard let tasks = self.windowManager.rootOverlay?.viewModel.mercenariesTasks else {
+                return
+            }
+            tasks.isRequested = requested
+            if requested {
+                tasks.setGameNoticeVisible(gameNoticeVisible)
+            }
+            self.updateMercenariesTaskListButton()
         }
     }
         
+    // Called from the BaconWatcher thread. The @Published writes have to happen on
+    // main: setting them here deadlocked against main-thread writes to the same
+    // view model, each side holding the lock the other one wanted (HSTRACKER-2XR).
     func setBaconState(_ mode: SelectedBattlegroundsGameMode, _ isAnyOpen: Bool) {
-        windowManager.tier7PreLobby.viewModel.battlegroundsGameMode = mode
-        windowManager.tier7PreLobby.viewModel.isModalOpen = !queueEvents.isInQueue && isAnyOpen
-        windowManager.battlegroundsSession.battlegroundsGameMode = mode
-        if #available(macOS 10.15, *) {
-            DispatchQueue.main.async {
-                self.updateTier7PreLobbyVisibility()
-                self.updateBattlegroundsGuidesPreLobbyVisibility()
+        let isModalOpen = !queueEvents.isInQueue && isAnyOpen
+        windowManager.rootOverlay?.viewModel.battlegroundsSession.battlegroundsGameMode = mode
+        DispatchQueue.main.async {
+            if let tier7PreLobby = self.windowManager.rootOverlay?.viewModel.tier7PreLobby {
+                tier7PreLobby.battlegroundsGameMode = mode
+                tier7PreLobby.isModalOpen = isModalOpen
             }
+            self.updateTier7PreLobbyVisibility()
+            self.updateBattlegroundsGuidesPreLobbyVisibility()
         }
     }
 
     func setBaconQueue(_ isAnyOpen: Bool) {
-        if #available(macOS 10.15, *) {
-            DispatchQueue.main.async {
-                self.updateTier7PreLobbyVisibility()
-                self.updateBattlegroundsGuidesPreLobbyVisibility()
-            }
+        DispatchQueue.main.async {
+            self.updateTier7PreLobbyVisibility()
+            self.updateBattlegroundsGuidesPreLobbyVisibility()
         }
     }
         
-    @available(macOS 10.15, *)
     @MainActor
     func updateTier7PreLobbyVisibility() {
-        let show = isRunning && isInMenu && !queueEvents.isInQueue && SceneHandler.scene == .bacon && Settings.enableTier7Overlay && Settings.showBattlegroundsTier7PreLobby && (windowManager.tier7PreLobby.viewModel.battlegroundsGameMode == .solo || windowManager.tier7PreLobby.viewModel.battlegroundsGameMode == .duos) && windowManager.tier7PreLobby.viewModel.visibility
+        guard let viewModel = windowManager.rootOverlay?.viewModel.tier7PreLobby else {
+            return
+        }
+
+        // hiding the panel resets the game mode and the watcher only emits on change
+        if viewModel.battlegroundsGameMode == .unknown && isInMenu && SceneHandler.scene == .bacon {
+            let mode = MirrorHelper.getSelectedBattlegroundsGameMode()
+            viewModel.battlegroundsGameMode = mode
+            windowManager.rootOverlay?.viewModel.battlegroundsSession.battlegroundsGameMode = mode
+        }
+
+        // Hearthstone being in the background isn't a term here, exactly as in
+        // HDT: the whole RootOverlay window is hidden for that
+        // (Game.updateRootOverlay), so folding it in would only make the panel
+        // reset itself every time the user alt-tabbed.
+        // subs can toggle this independently, non-subs can just toggle the Tier7 setting above
+        let preLobbyEnabled = Settings.showBattlegroundsTier7PreLobby || !(HSReplayAPI.accountData?.is_tier7 ?? false)
+        let show = isRunning && isInMenu && !queueEvents.isInQueue && SceneHandler.scene == .bacon && Settings.enableTier7Overlay && preLobbyEnabled && (viewModel.battlegroundsGameMode == .solo || viewModel.battlegroundsGameMode == .duos) && viewModel.visibility
         if show {
             Task.init {
-                _ = await windowManager.tier7PreLobby.viewModel.update()
+                await viewModel.update()
             }
-            if Settings.showBattlegroundsTier7PreLobby || !(HSReplayAPI.accountData?.is_tier7 ?? false) {
-                Task.init {
-                    _ = await windowManager.tier7PreLobby.viewModel.update()
-                }
-            }
-            if self.hearthstoneRunState.isActive {
-                self.windowManager.tier7PreLobby.isVisible = true
-                self.windowManager.show(controller: self.windowManager.tier7PreLobby, show: true, frame: SizeHelper.tier7PreLobbyFrame())
-            }
-        } else {
-            self.windowManager.tier7PreLobby.isVisible = false
-            self.windowManager.show(controller: self.windowManager.tier7PreLobby, show: false)
+        } else if viewModel.isShown {
+            // HDT's _tier7PreLobbyBehavior.HideCallback. Gated on the
+            // shown -> hidden transition because that is the only time
+            // OverlayElementBehavior.Hide() fires it - it early-returns when
+            // the element is already collapsed - and this runs on every lobby
+            // tick. softReset() clears battlegroundsGameMode, as HDT's
+            // SoftReset() does, but leaves the last state on screen so the
+            // panel refreshes silently the next time it is shown; the next
+            // call re-reads the mode from memory above, since BaconWatcher
+            // only reports changes.
+            viewModel.softReset()
         }
+        viewModel.isShown = show
     }
 
     // Mirrors HDT's InBattlegroundsScene: true while sitting in the Battlegrounds
@@ -1070,7 +1071,12 @@ class Game: NSObject, PowerEventHandler {
     // cleared out from under a match that is about to take the panel over via
     // updateBattlegroundsOverlay()'s hand-off - only a genuine leave (back to the
     // main menu, say) clears it here.
-    @available(macOS 10.15, *)
+    //
+    // The transition only keeps an open pre-lobby up, it never opens one - as
+    // HDT's `BgsGuidesPreLobbyVisible || SceneHandler.Scene == Mode.BACON`.
+    // Once the match has taken the panel over, a call landing mid-transition
+    // would otherwise re-enter the pre-lobby and swap the match's Tier7 comp
+    // guides for the unfiltered lobby list.
     @MainActor
     func updateBattlegroundsGuidesPreLobbyVisibility() {
         guard let guidesTabs = windowManager.rootOverlay?.viewModel.battlegroundsGuidesTabs else {
@@ -1079,10 +1085,11 @@ class Game: NSObject, PowerEventHandler {
 
         guidesTabs.isInQueue = queueEvents.isInQueue
 
-        let show = isRunning && isBaconSceneOrTransitioningToFromMatch && Settings.showBattlegroundsBrowser && Settings.showBattlegroundsGuidesPreLobby
+        let inScene = guidesTabs.isPreLobby ? isBaconSceneOrTransitioningToFromMatch : SceneHandler.scene == .bacon
+        let show = isRunning && inScene && Settings.showBattlegroundsBrowser && Settings.showBattlegroundsGuidesPreLobby
         if show {
             if !guidesTabs.isPreLobby {
-                let mode = windowManager.tier7PreLobby.viewModel.battlegroundsGameMode
+                let mode = windowManager.rootOverlay?.viewModel.tier7PreLobby.battlegroundsGameMode
                 windowManager.rootOverlay?.viewModel.battlegroundsMinionsGuide.enterPreLobby(isDuos: mode == .duos)
                 guidesTabs.activeTab = nil
                 guidesTabs.isPreLobby = true
@@ -1103,16 +1110,21 @@ class Game: NSObject, PowerEventHandler {
     
     func updateVisibilities() {
         updateBattlegroundsSessionVisibility()
-        if #available(macOS 10.15, *) {
-            DispatchQueue.main.async {
-                self.updateTier7PreLobbyVisibility()
-            }
+        DispatchQueue.main.async {
+            self.updateTier7PreLobbyVisibility()
         }
 //        updateMulliganGuidePreLobbyVisibility()
     }
     
+    // The session panel is a RootOverlay child rather than a window of its own,
+    // so refreshing it is a view-model call - wrapped here because the callers
+    // are not themselves gated on the SwiftUI baseline.
+    func updateBattlegroundsSessionPanel() {
+        windowManager.rootOverlay?.viewModel.battlegroundsSession.update()
+    }
+
     func updateBattlegroundsSessionVisibility(_ isFriendsListOpen: Bool = false) {
-        let show = isRunning && ((Settings.hideAllWhenGameInBackground && hearthstoneRunState.isActive) || !Settings.hideAllWhenGameInBackground) && Settings.showSessionRecap
+        let show = isRunning && isGameInForeground && Settings.showSessionRecap
                 && (
                     (
                         // Scene is not transitioning
@@ -1131,23 +1143,8 @@ class Game: NSObject, PowerEventHandler {
                     )
                 ) && !isFriendsListOpen
 
-        if show {
-            var rect = SizeHelper.battlegroundsSessionFrame()
-            if !Settings.autoPositionTrackers {
-                if let savedRect = Settings.battlegroundsSessionFrame {
-                    rect = savedRect
-                }
-            }
-            DispatchQueue.main.async {
-                self.windowManager.battlegroundsSession.update()
-                self.windowManager.show(controller: self.windowManager.battlegroundsSession, show: true, frame: rect)
-                self.windowManager.battlegroundsSession.updateSectionsVisibilities()
-                self.windowManager.battlegroundsSession.updateScaling()
-            }
-        } else {
-            DispatchQueue.main.async {
-                self.windowManager.show(controller: self.windowManager.battlegroundsSession, show: false)
-            }
+        DispatchQueue.main.async {
+            self.windowManager.rootOverlay?.viewModel.battlegroundsSession.setShown(show)
         }
     }
 
@@ -1156,6 +1153,8 @@ class Game: NSObject, PowerEventHandler {
     var buildNumber: Int = 0
     var playerIDNameMapping = SynchronizedDictionary<Int, String>()
     var playerIdsByPlayerName = SynchronizedDictionary<String, Int>()
+    // Whether this game's Power.log has told us the Hearthstone build yet
+    var parsedBuildNumber = false
     
     var choicesById = SynchronizedDictionary<Int, IHsChoice>()
     var choicesByTaskList = SynchronizedDictionary<Int, [IHsChoice]>()
@@ -1172,6 +1171,10 @@ class Game: NSObject, PowerEventHandler {
     func add(powerLog: LogLine) {
         self.powerLog.append(powerLog)
     }
+
+    func clearPowerLog() {
+        self.powerLog = []
+    }
     
     var playedCards: [PlayedCard] = []
     var proposedAttackerEntityId: Int = 0
@@ -1181,6 +1184,7 @@ class Game: NSObject, PowerEventHandler {
     var currentMode: Mode? = .invalid
     var previousMode: Mode? = .invalid
     private var _battlegroundsBoardState: BattlegroundsBoardState?
+    private var _battlegroundsDeityState: BattlegroundsDeityState?
     var primaryPlayerId = 0
     
     private var _brawlInfo: BrawlInfo?
@@ -1265,9 +1269,16 @@ class Game: NSObject, PowerEventHandler {
     // swiftlint:enable large_tuple
     var joustReveals = 0
     var dredgeCounter = 0
+    var boardOrderCounter = 0
 
     var lastCardPlayed = 0
     var lastEntityChosenOnDiscover = 0
+    var lastPlayBlockTime: LogDate?
+    /// HDT's `GameTime.Time`: the time of the last log line read, nil from a
+    /// reset until the log reader reads the next one - while there is nothing
+    /// in the game worth drawing. Unlike HDT's it does not start out empty, so
+    /// the active deck still shows before Hearthstone has logged anything.
+    var gameTime: LogDate? = LogDate(date: Date.distantPast)
     var gameEnded = true
     internal private(set) var currentDeck: PlayingDeck?
 
@@ -1302,6 +1313,8 @@ class Game: NSObject, PowerEventHandler {
     
     private var _battlegroundsRatingInfo: MirrorBattlegroundRatingInfo?
     
+    private var _arenaRatingInfo: MirrorArenaRatingInfo?
+    
     private var _mercenariesRating: Int?
     
     private var isReconnect = false
@@ -1322,8 +1335,14 @@ class Game: NSObject, PowerEventHandler {
         return MirrorHelper.getMercenariesMapInfo()
     }
     
+    // The race caches and battlegroundsLobbyInfo are read from the log reader,
+    // the watchers, the main thread and detached tasks while reset() and the
+    // lobby info watcher replace them, so every access goes through this lock
+    // (Sentry HSTRACKER-33J, HSTRACKER-33P). The mirror read stays outside it.
+    private let battlegroundsStateLock = UnfairLock()
+
     private var _availableRaces: [Race]?
-    
+
     private var _unavailableRaces: [Race]?
     
     var adventureOpponentId: String?
@@ -1332,36 +1351,36 @@ class Game: NSObject, PowerEventHandler {
     var hideBattlegroundsTurn = false
     
     var availableRaces: [Race]? {
-        if _availableRaces == nil {
-            if let races = MirrorHelper.getAvailableBattlegroundsRaces() {
-                let newRaces = races.compactMap({ x in x.intValue > 0 && x.intValue < Race.allCases.count ? Race.allCases[x.intValue] : nil })
-                logger.info("Battlegrounds available races: \(newRaces) - from mirror \(races)")
-                if newRaces.count > 0 && newRaces.count == races.count {
-                    _availableRaces = newRaces
-                    return _availableRaces
-                }
+        if let cached = battlegroundsStateLock.around({ _availableRaces }) {
+            return cached
+        }
+        if let races = MirrorHelper.getAvailableBattlegroundsRaces() {
+            let newRaces = races.compactMap({ x in x.intValue > 0 ? Race.allCases[safeIndex: x.intValue] : nil })
+            logger.info("Battlegrounds available races: \(newRaces) - from mirror \(races)")
+            if newRaces.count > 0 && newRaces.count == races.count {
+                battlegroundsStateLock.around { _availableRaces = newRaces }
+                return newRaces
             }
         }
-        return _availableRaces
+        return nil
     }
-    
+
     var unavailableRaces: [Race]? {
-        if _unavailableRaces == nil {
-            if let races = availableRaces, races.count > 0 && races[0] != .invalid {
-                var newRaces = [Race]()
-                for race in Database.battlegroundRaces where !races.contains(race) {
-                    newRaces.append(race)
-                }
-                if newRaces.count > 0 {
-                    logger.info("Battlegrounds unavailable races: \(newRaces) - all races \(races)")
-                    _unavailableRaces = newRaces
-                    return _unavailableRaces
-                } else {
-                    return nil
-                }
+        if let cached = battlegroundsStateLock.around({ _unavailableRaces }) {
+            return cached
+        }
+        if let races = availableRaces, races.count > 0 && races[0] != .invalid {
+            var newRaces = [Race]()
+            for race in Database.battlegroundRaces where !races.contains(race) {
+                newRaces.append(race)
+            }
+            if newRaces.count > 0 {
+                logger.info("Battlegrounds unavailable races: \(newRaces) - all races \(races)")
+                battlegroundsStateLock.around { _unavailableRaces = newRaces }
+                return newRaces
             }
         }
-        return _unavailableRaces
+        return nil
     }
 
     var battlegroundsRatingInfo: MirrorBattlegroundRatingInfo? {
@@ -1369,12 +1388,35 @@ class Game: NSObject, PowerEventHandler {
             return info
         }
         
-        _battlegroundsRatingInfo = MirrorHelper.getBattlegroundsRatingInfo()
+        cacheBattlegroundRatingInfo()
         
         logger.debug("Got battlegroundsRatingInfo=\(_battlegroundsRatingInfo ?? MirrorBattlegroundRatingInfo())")
         return _battlegroundsRatingInfo
     }
+
+    private(set) var battlegroundsRatingInfoCachedAt: Date?
     
+    /// Read from the arena landing page, so it is only there while that scene is
+    /// up - SceneHandler caches it on the way into the draft. The lazy read is
+    /// HDT's `??=` fallback for when it never got cached.
+    var arenaRatingInfo: MirrorArenaRatingInfo? {
+        if let info = _arenaRatingInfo {
+            return info
+        }
+        _arenaRatingInfo = MirrorHelper.getArenaRatingInfo()
+        return _arenaRatingInfo
+    }
+
+    /// The rating for the mode being played; the two arena ladders are rated
+    /// separately.
+    var arenaRating: Int? {
+        switch currentGameType {
+        case .gt_underground_arena: return arenaRatingInfo?.undergroundRating.intValue
+        case .gt_arena: return arenaRatingInfo?.rating.intValue
+        default: return nil
+        }
+    }
+
     var matchInfo: MatchInfo? {
         
         if _matchInfo != nil {
@@ -1536,24 +1578,21 @@ class Game: NSObject, PowerEventHandler {
     
     init(hearthstoneRunState: HearthstoneRunState) {
         self.hearthstoneRunState = hearthstoneRunState
-		turnTimer = TurnTimer(gui: windowManager.timerHud)
+		turnTimer = TurnTimer(windowManager: windowManager)
         activeEffects = ActiveEffects()
         counterManager = CounterManager()
         relatedCardsManager = RelatedCardsManager()
+        arenaPackagesManager = ArenaPackagesManager()
         super.init()
         counterManager.initialize(game: self)
         _battlegroundsBoardState = BattlegroundsBoardState(game: self)
+        _battlegroundsDeityState = BattlegroundsDeityState(game: self)
 		player = Player(local: true, game: self)
         opponent = Player(local: false, game: self)
         secretsManager = SecretsManager(game: self, availableSecrets: RemoteArenaSettings(), relatedCardsManager: relatedCardsManager)
         secretsManager?.onChanged = { [weak self] cards in
             self?.updateSecretTracker(cards: cards)
         }
-		
-		windowManager.startManager()
-        windowManager.playerTracker.window?.delegate = self
-        windowManager.opponentTracker.window?.delegate = self
-        windowManager.battlegroundsSession.window?.delegate = self
 		
 		let center = NotificationCenter.default
 		
@@ -1565,21 +1604,38 @@ class Game: NSObject, PowerEventHandler {
 		                                 Settings.show_win_loss_ratio, Settings.player_in_hand_color, Settings.show_deck_name,
 		                                 Settings.player_graveyard_details_frame, Settings.player_graveyard_frame,
                                          Settings.player_cards_top, Settings.player_cards_bottom, Settings.player_cards_top,
-                                         Settings.player_cards_bottom, Settings.hide_player_sideboards]
+                                         Settings.player_cards_bottom, Settings.hide_player_sideboards,
+                                         // Where the stack sits, how big it is drawn and what order its
+                                         // sections come in - see TrackerPanelViewModel.
+                                         Settings.player_deck_top, Settings.player_deck_left, Settings.player_deck_height,
+                                         Settings.overlay_player_scaling, Settings.player_opacity,
+                                         Settings.overlay_center_player_stack, Settings.deck_panel_order_player]
 		
 		// events that should update the opponent's tracker
 		let opponentTrackerUpdateEvents = [Settings.show_opponent_tracker, Settings.opponent_card_count, Settings.opponent_draw_chance,
 		                                   Settings.opponent_deathrattle_frame,
 		                                   Settings.show_opponent_class, Settings.opponent_graveyard_frame,
 		                                   Settings.opponent_graveyard_details_frame,
-                                           Settings.opponent_related_cards]
+                                           Settings.opponent_related_cards,
+                                           Settings.hide_opponent_arena_packages,
+                                           Settings.opponent_deck_top, Settings.opponent_deck_left,
+                                           Settings.opponent_deck_height, Settings.overlay_opponent_scaling,
+                                           Settings.opponent_opacity, Settings.overlay_center_opponent_stack,
+                                           Settings.deck_panel_order_opponent,
+                                           // HDT hooks RelatedCardVisibilitySettings.Changed up to
+                                           // Core.UpdateOpponentCards; here the setting's own
+                                           // notification does the same job.
+                                           Settings.related_card_visibility_overrides]
 		
 		// events that should update all trackers
 		let allTrackerUpdateEvents = [Settings.rarity_colors, Events.reload_decks, Settings.window_locked, Settings.auto_position_trackers,
 		                              Events.space_changed, Events.hearthstone_closed, Events.hearthstone_running,
 		                              Events.hearthstone_active, Events.hearthstone_deactived, Settings.can_join_fullscreen,
 		                              Settings.hide_all_trackers_when_not_in_game, Settings.hide_all_trackers_when_game_in_background,
-		                              Settings.card_size, Settings.theme_token]
+		                              Settings.card_size, Settings.theme_token,
+                                      Settings.secrets_panel_top, Settings.secrets_panel_left,
+                                      Settings.secrets_panel_height, Settings.secrets_panel_scaling,
+                                      Settings.tracker_opacity]
         
         for option in playerTrackerUpdateEvents {
             let observer = center.addObserver(forName: NSNotification.Name(rawValue: option), object: nil, queue: OperationQueue.main) { _ in
@@ -1635,10 +1691,8 @@ class Game: NSObject, PowerEventHandler {
                 self.updateBattlegroundsOverlays()
                 self.updateConstructedMulliganOverlays()
                 self.updateActiveEffects()
-                if #available(macOS 10.15, *) {
-                    self.updateMaxResourcesWidget()
-                    self.updateRootOverlay()
-                }
+                self.updateMaxResourcesWidget()
+                self.updateRootOverlay()
             }
             self.counter = 0
         } else {
@@ -1652,8 +1706,9 @@ class Game: NSObject, PowerEventHandler {
         })
     }
 
-    func reset() {
+    func reset(updateUI: Bool = true) {
         logger.verbose("Reseting Game")
+        gameTime = nil
         currentTurn = 0
         hasValidDeck = false
         gameId = UUID.init().uuidString
@@ -1682,6 +1737,7 @@ class Game: NSObject, PowerEventHandler {
 		
         lastCardPlayed = 0
         lastEntityChosenOnDiscover = 0
+        lastPlayBlockTime = nil
         
         currentEntityHasCardId = false
         playerUsedHeroPower = false
@@ -1700,6 +1756,7 @@ class Game: NSObject, PowerEventHandler {
         
         playerIDNameMapping.removeAll()
         playerIdsByPlayerName.removeAll()
+        parsedBuildNumber = false
         choicesById.removeAll()
         choicesByTaskList.removeAll()
 
@@ -1711,25 +1768,28 @@ class Game: NSObject, PowerEventHandler {
         opponent.reset()
         activeEffects.reset()
         relatedCardsManager.reset()
-        updateSecretTracker(cards: [])
         resetPlayerResourcesWidgets()
-        windowManager.hideGameTrackers()
+        if updateUI {
+            updateSecretTracker(cards: [])
+            windowManager.hideGameTrackers()
+        }
 		
 		_spectator = nil
-        _availableRaces = nil
-        _unavailableRaces = nil
+        battlegroundsStateLock.around {
+            _availableRaces = nil
+            _unavailableRaces = nil
+        }
         _brawlInfo = nil
         _battlegroundsBoardState?.reset()
+        _battlegroundsDeityState?.reset()
         _battlegroundsHeroPickStatsParams = nil
         _battlegroundsHeroPickState = nil
         _mulliganGuideParams = nil
         _mulliganV2Params = nil
         _mulliganState = nil
         mulliganCardStats = nil
-        windowManager.battlegroundsDetailsWindow.reset()
-        DispatchQueue.main.async {
-            self.windowManager.bobsBuddyPanel.resetDisplays()
-        }
+        windowManager.rootOverlay?.viewModel.battlegroundsOpponentInfo.reset()
+        windowManager.rootOverlay?.viewModel.bobsBuddy.resetDisplays()
         updateTurnCounter(turn: 1)
         
         hideBobsBuddy = false
@@ -1737,6 +1797,7 @@ class Game: NSObject, PowerEventHandler {
         
         adventureOpponentId = nil
         dredgeCounter = 0
+        boardOrderCounter = 0
         
         triangulatePlayed = false
         
@@ -1746,6 +1807,7 @@ class Game: NSObject, PowerEventHandler {
         
         minionsInPlay.removeAll()
         minionsInPlayByPlayer.removeAll()
+        slimedMinions.removeAll()
         resetPlayerResourcesWidgets()
     }
     
@@ -1757,6 +1819,11 @@ class Game: NSObject, PowerEventHandler {
     
     func cacheBattlegroundRatingInfo() {
         _battlegroundsRatingInfo = MirrorHelper.getBattlegroundsRatingInfo()
+        battlegroundsRatingInfoCachedAt = Date()
+    }
+    
+    func cacheArenaRating() {
+        _arenaRatingInfo = MirrorHelper.getArenaRatingInfo()
     }
     
     func cacheMercenariesRatingInfo() {
@@ -1978,9 +2045,7 @@ class Game: NSObject, PowerEventHandler {
         
         if isTraditionalHearthstoneMatch {
             CardLegalityChecker.loadCardsByFormat(gameType: currentGameType, format: currentFormatType)
-            if #available(macOS 10.15, *) {
-                RelatedCardsManager.loadRelatedCardsSummaryKeywords()
-            }
+            RelatedCardsManager.loadRelatedCardsSummaryKeywords()
         }
 
 		// update spectator information
@@ -1995,8 +2060,7 @@ class Game: NSObject, PowerEventHandler {
         if isBattlegroundsMatch() {
             battlegroundsDetails = UploadMetaData.BattlegroundsLobbyDetails()
             DispatchQueue.main.async {
-                self.windowManager.battlegroundsSession.update()
-                self.windowManager.battlegroundsSession.updateScaling()
+                self.updateBattlegroundsSessionPanel()
             }
         }
 		
@@ -2011,47 +2075,53 @@ class Game: NSObject, PowerEventHandler {
                                            "deckId": "\(self.getCurrentDeckIdIfAppropriate())"],
                           level: .info)
         
-        windowManager.linkOpponentDeckPanel.isFriendlyMatch = isFriendlyMatch
+        windowManager.rootOverlay?.viewModel.linkOpponentDeck.isFriendlyMatch = isFriendlyMatch
         
-        if isBattlegroundsMatch() && currentGameMode == .spectator {
-            windowManager.tier7PreLobby.viewModel.reset()
+        if isBattlegroundsMatch() && currentGameMode == .spectator, let tier7PreLobby = windowManager.rootOverlay?.viewModel.tier7PreLobby {
+            DispatchQueue.main.async {
+                tier7PreLobby.reset()
+            }
         }
         
         if isFriendlyMatch {
             if !Settings.interactedWithLinkOpponentDeck {
-                windowManager.linkOpponentDeckPanel.autoShown = true
-                windowManager.linkOpponentDeckPanel.show()
+                windowManager.rootOverlay?.viewModel.linkOpponentDeck.autoShown = true
+                windowManager.rootOverlay?.viewModel.linkOpponentDeck.show()
             }
         }
         
         if isBattlegroundsMatch() {
-            windowManager.battlegroundsSession.update()
-            if #available(macOS 10.15, *) {
-                Task.detached {
-                    await self.windowManager.battlegroundsSession.updateCompositionStatsVisibility()
-                }
-                Task.detached {
-                    await self.windowManager.rootOverlay?.viewModel.battlegroundsCompsGuides.onMatchStart()
-                }
-                Task.detached {
-                    await self.windowManager.rootOverlay?.viewModel.battlegroundsHeroGuides.update()
-                }
-                Task.detached {
-                    await self.windowManager.rootOverlay?.viewModel.battlegroundsTrinketGuides.update()
-                }
-                Task.detached {
-                    await self.windowManager.rootOverlay?.viewModel.battlegroundsAnomalyGuides.update()
-                }
-                Task.detached {
-                    await self.windowManager.rootOverlay?.viewModel.battlegroundsQuestGuides.update()
-                }
-                DispatchQueue.main.async {
-                    self.windowManager.rootOverlay?.viewModel.battlegroundsMinionsGuide.onMatchStart()
-                    // GameEventHandler's HandleGameStart calls
-                    // BattlegroundsMinionPinningViewModel.Reset(), which re-arms
-                    // the key-piece recommendations from the auto-enable setting.
-                    self.windowManager.rootOverlay?.viewModel.battlegroundsMinionPinning.reset()
-                }
+            updateBattlegroundsSessionPanel()
+            Task.detached {
+                await self.windowManager.rootOverlay?.viewModel.battlegroundsSession.updateCompositionStatsVisibility()
+            }
+            Task.detached {
+                await self.windowManager.rootOverlay?.viewModel.battlegroundsCompsGuides.onMatchStart()
+            }
+            Task.detached {
+                await self.windowManager.rootOverlay?.viewModel.battlegroundsHeroGuides.update()
+            }
+            Task.detached {
+                await self.windowManager.rootOverlay?.viewModel.battlegroundsTrinketGuides.update()
+            }
+            Task.detached {
+                await self.windowManager.rootOverlay?.viewModel.battlegroundsAnomalyGuides.update()
+            }
+            Task.detached {
+                await self.windowManager.rootOverlay?.viewModel.battlegroundsQuestGuides.update()
+            }
+            DispatchQueue.main.async {
+                self.windowManager.rootOverlay?.viewModel.battlegroundsMinionsGuide.onMatchStart()
+                // GameEventHandler's HandleGameStart calls
+                // BattlegroundsMinionPinningViewModel.Reset(), which re-arms
+                // the key-piece recommendations from the auto-enable setting.
+                self.windowManager.rootOverlay?.viewModel.battlegroundsMinionPinning.reset()
+            }
+        }
+
+        if isArenaMatch {
+            Task.detached { [weak self] in
+                await self?.arenaPackagesManager.updatePackages()
             }
         }
     }
@@ -2076,17 +2146,14 @@ class Game: NSObject, PowerEventHandler {
             
             if self.isTraditionalHearthstoneMatch {
                 CardLegalityChecker.loadCardsByFormat(gameType: self.currentGameType, format: self.currentFormatType)
-                if #available(macOS 10.15, *) {
-                    RelatedCardsManager.loadRelatedCardsSummaryKeywords()
-                }
+                RelatedCardsManager.loadRelatedCardsSummaryKeywords()
             }
             
             if self.isBattlegroundsMatch() {
                 if (self.gameEntity?[.step] ?? 0) > Step.begin_mulligan.rawValue {
                     self.isReconnect = true
                     DispatchQueue.main.async {
-                        self.windowManager.battlegroundsSession.update()
-                        self.windowManager.battlegroundsSession.updateScaling()
+                        self.updateBattlegroundsSessionPanel()
                     }
                     Watchers.battlegroundsLeaderboardWatcher.run()
                     Watchers.battlegroundsLobbyInfoWatcher.run()
@@ -2094,6 +2161,12 @@ class Game: NSObject, PowerEventHandler {
                         Watchers.battlegroundsTeammateBoardStateWatcher.run()
                     }
                     self.updateBattlegroundsOverlays()
+                }
+            }
+
+            if self.isArenaMatch {
+                Task.detached { [weak self] in
+                    await self?.arenaPackagesManager.updatePackages()
                 }
             }
         }
@@ -2115,6 +2188,7 @@ class Game: NSObject, PowerEventHandler {
 		
         handleEndGame()
         self.powerLog = []
+        AppDelegate.instance().coreManager?.handleGameEnd()
 
         isReconnect = false
         secretsManager?.reset()
@@ -2139,7 +2213,18 @@ class Game: NSObject, PowerEventHandler {
         DispatchQueue.main.async {
             self.updateMulliganGuidePreLobby()
         }
+
+        if refreshTier7TrialInMenu {
+            refreshTier7TrialInMenu = false
+            Task.detached {
+                await Tier7Trial.refresh()
+            }
+        }
     }
+
+    // Set when a Battlegrounds match ends; HDT refreshes the Tier7 trial from
+    // HandleInMenu when the last game was Battlegrounds.
+    private var refreshTier7TrialInMenu = false
 	
 	private func generateEndgameStatistics() -> InternalGameStats? {
 		let result = InternalGameStats()
@@ -2202,6 +2287,7 @@ class Game: NSObject, PowerEventHandler {
 		} else if self.currentGameMode == .arena {
 			result.arenaLosses = self.arenaInfo?.losses ?? 0
 			result.arenaWins = self.arenaInfo?.wins ?? 0
+			result.arenaRating = self.arenaRating
 		} else if self.currentGameMode == .brawl, let brawlInfo = self.brawlInfo {
 			result.brawlWins = brawlInfo.wins
 			result.brawlLosses = brawlInfo.losses
@@ -2235,6 +2321,7 @@ class Game: NSObject, PowerEventHandler {
 		result.scenarioId = self.matchInfo?.missionId ?? 0
 		result.brawlSeasonId = self.matchInfo?.brawlSeasonId ?? 0
 		result.rankedSeasonId = self.matchInfo?.rankedSeasonId ?? 0
+		result.arenaSeasonId = self.matchInfo?.arenaSeasonId ?? 0
         
         let confirmedCards = self.player.revealedCards.filter { x in x.collectible } + self.player.knownCardsInDeck.filter { x in x.collectible && !x.isCreated }
         if let currentDeck, currentDeck.hsDeckId ?? 0 > 0 {
@@ -2257,6 +2344,7 @@ class Game: NSObject, PowerEventHandler {
             let finalPlacement = hero?[.player_leaderboard_place] ?? 0
             if battlegroundsDetails != nil {
                 battlegroundsDetails?.anomaly_dbf_id = gameEntity?[.bacon_global_anomaly_dbid]
+                battlegroundsDetails?.deity_dbf_id = BattlegroundsUtils.getBattlegroundsDeityDbfId(game: gameEntity)
                 battlegroundsDetails?.final_placement = finalPlacement
                 
                 battlegroundsDetails?.friendly_hero_raw_dbf_id = hero?.card.dbfId
@@ -2322,9 +2410,7 @@ class Game: NSObject, PowerEventHandler {
         self.handledGameEnd = true
                 
         // clear any left over hover
-        DispatchQueue.main.async {
-            self.windowManager.forceHideFloatingCard()
-        }
+        windowManager.forceHideCardHover()
         logger.verbose("End game: \(currentGameStats)")
         let stats = currentGameStats.toGameStats()
         invalidateMatchInfoCache()
@@ -2342,34 +2428,33 @@ class Game: NSObject, PowerEventHandler {
             OpponentDeadForTracker.reset()
             updatePostGameBattlegroundsRating(gameStats: currentGameStats)
             captureBattlegroundsGame(stats: currentGameStats)
-            windowManager.battlegroundsHeroPicking.viewModel.reset()
-            windowManager.battlegroundsQuestPicking.viewModel.reset()
-            windowManager.battlegroundsTrinketPicking.viewModel.reset()
-            if #available(macOS 10.15, *) {
-                // GameEventHandler's IsBattlegroundsMatch branch clears the trial
-                // once the match it was activated for is over, so the next game
-                // has to spend a trial of its own rather than riding this token.
-                Tier7Trial.clear()
-                // These mutate @Published properties on ObservableObjects
-                // (unlike the legacy KVO-based ViewModel.reset() calls
-                // above), which Combine requires happen on the main thread.
-                DispatchQueue.main.async {
-                    // Drops the top bar itself, not just its contents: without this
-                    // the guides panel survived the game-over screen and followed
-                    // the player back to the main menu.
-                    self.windowManager.rootOverlay?.viewModel.battlegroundsGuidesTabs.onMatchEnd()
-                    self.windowManager.rootOverlay?.viewModel.battlegroundsCompsGuides.onMatchEnd()
-                    self.windowManager.rootOverlay?.viewModel.battlegroundsHeroGuides.onMatchEnd()
-                    self.windowManager.rootOverlay?.viewModel.battlegroundsQuestGuides.onMatchEnd()
-                    self.windowManager.rootOverlay?.viewModel.battlegroundsMinionsGuide.onMatchEnd()
-                    // HideBgsTopBar resets the Inspiration panel alongside the
-                    // rest of the top bar, so it never carries a lineup - or its
-                    // open state - into the next match.
-                    self.windowManager.rootOverlay?.viewModel.battlegroundsInspiration.reset()
-                    // HideBgsMinionPinning: pins never survive a match, and the
-                    // panel goes with them.
-                    self.windowManager.rootOverlay?.viewModel.battlegroundsMinionPinning.onMatchEnd()
-                }
+            windowManager.rootOverlay?.viewModel.battlegroundsHeroPicking.reset()
+            windowManager.rootOverlay?.viewModel.battlegroundsQuestPicking.reset()
+            windowManager.rootOverlay?.viewModel.battlegroundsTrinketPicking.reset()
+            windowManager.rootOverlay?.viewModel.battlegroundsHeroPowerPicking.reset()
+            // The trial is cleared and its status refetched once back in the
+            // menu (see inMenu), so the next game has to spend a trial of its
+            // own rather than riding this token.
+            refreshTier7TrialInMenu = true
+            // These mutate @Published properties on ObservableObjects
+            // (unlike the legacy KVO-based ViewModel.reset() calls
+            // above), which Combine requires happen on the main thread.
+            DispatchQueue.main.async {
+                // Drops the top bar itself, not just its contents: without this
+                // the guides panel survived the game-over screen and followed
+                // the player back to the main menu.
+                self.windowManager.rootOverlay?.viewModel.battlegroundsGuidesTabs.onMatchEnd()
+                self.windowManager.rootOverlay?.viewModel.battlegroundsCompsGuides.onMatchEnd()
+                self.windowManager.rootOverlay?.viewModel.battlegroundsHeroGuides.onMatchEnd()
+                self.windowManager.rootOverlay?.viewModel.battlegroundsQuestGuides.onMatchEnd()
+                self.windowManager.rootOverlay?.viewModel.battlegroundsMinionsGuide.onMatchEnd()
+                // HideBgsTopBar resets the Inspiration panel alongside the
+                // rest of the top bar, so it never carries a lineup - or its
+                // open state - into the next match.
+                self.windowManager.rootOverlay?.viewModel.battlegroundsInspiration.reset()
+                // HideBgsMinionPinning: pins never survive a match, and the
+                // panel goes with them.
+                self.windowManager.rootOverlay?.viewModel.battlegroundsMinionPinning.onMatchEnd()
             }
             hideBattlegroundsHeroPanel()
             hideBattlegroundsTimewarpPanel()
@@ -2380,15 +2465,13 @@ class Game: NSObject, PowerEventHandler {
                 self.player.mulliganCardStats = nil
                 self.hideMulliganGuideStats()
             }
-            if #available(macOS 10.15, *) {
-                // Covers game-end paths that skip handlePlayerMulliganDone() entirely,
-                // e.g. conceding mid-mulligan (mulligan_state never reaches .done, so
-                // that cleanup never runs and the guide/live polling would otherwise
-                // keep running with stale data after the match is over).
-                stopMulliganLivePolling()
-                DispatchQueue.main.async {
-                    self.windowManager.rootOverlay?.viewModel.mulliganGuideV2.reset()
-                }
+            // Covers game-end paths that skip handlePlayerMulliganDone() entirely,
+            // e.g. conceding mid-mulligan (mulligan_state never reaches .done, so
+            // that cleanup never runs and the guide/live polling would otherwise
+            // keep running with stale data after the match is over).
+            stopMulliganLivePolling()
+            DispatchQueue.main.async {
+                self.windowManager.rootOverlay?.viewModel.mulliganGuideV2.reset()
             }
             opponent.isPlayingWhizbang = false
             Player.knownOpponentDeck = nil
@@ -2423,7 +2506,7 @@ class Game: NSObject, PowerEventHandler {
         
         if isBattlegroundsMatch() {
             recordBattlegroundsGame()
-            windowManager.battlegroundsSession.onGameEnd(gameStats: currentGameStats)
+            windowManager.rootOverlay?.viewModel.battlegroundsSession.onGameEnd()
         }
         
         activeEffects.reset()
@@ -2431,6 +2514,10 @@ class Game: NSObject, PowerEventHandler {
     }
     
     private func updatePostGameBattlegroundsRating(gameStats: InternalGameStats) {
+        if let heroSelectionRating = battlegroundsHeroSelectionRating, heroSelectionRating.gameId == gameId {
+            gameStats.battlegroundsRatingAfter = heroSelectionRating.rating
+            return
+        }
         if let data = UploadMetaData.retryWhileNull(f: MirrorHelper.getBattlegroundsRatingChange, tries: 5, delay: 500) {
             gameStats.battlegroundsRatingAfter = data.ratingNew.intValue
         } else {
@@ -2700,10 +2787,7 @@ class Game: NSObject, PowerEventHandler {
         }
         _pendingBattlegroundsGame = nil
         BattlegroundsLastGames.instance.addGame(startTime: pending.stats.startTime, endTime: pending.stats.endTime, hero: pending.heroCardId, rating: pending.stats.battlegroundsRating, ratingAfter: pending.stats.battlegroundsRatingAfter, placement: pending.placement, finalBoard: pending.finalBoard, friendlyGame: pending.friendlyGame, duos: pending.duos)
-        DispatchQueue.main.async {
-            self.windowManager.battlegroundsSession.update()
-            self.windowManager.battlegroundsSession.updateScaling()
-        }
+        updateBattlegroundsSessionPanel()
     }
 
     func turnNumber() -> Int {
@@ -2799,34 +2883,35 @@ class Game: NSObject, PowerEventHandler {
                 self.hideMulliganGuideStats()
                 self.player.mulliganCardStats = nil
                 
-                self.windowManager.battlegroundsHeroPicking.viewModel.reset()
-                self.windowManager.battlegroundsQuestPicking.viewModel.reset()
-                self.windowManager.battlegroundsTrinketPicking.viewModel.reset()
+                self.windowManager.rootOverlay?.viewModel.battlegroundsHeroPicking.reset()
+                self.windowManager.rootOverlay?.viewModel.battlegroundsQuestPicking.reset()
+                self.windowManager.rootOverlay?.viewModel.battlegroundsTrinketPicking.reset()
+                self.windowManager.rootOverlay?.viewModel.battlegroundsHeroPowerPicking.reset()
                 self.hideBattlegroundsHeroPanel()
                 self.hideBattlegroundsTimewarpPanel()
-                self.windowManager.battlegroundsSession.update()
-                self.windowManager.battlegroundsSession.updateScaling()
+                self.updateBattlegroundsSessionPanel()
             }
             
             if isBattlegroundsMatch() {
                 DispatchQueue.main.async { [self] in
                     self.primaryPlayerId = self.player.id
-                    self.isBattlegroundsCombatPhase = true
+                    self.isBattlegroundsCombatPhase = false
+                    self.onBattlegroundsShoppingStart()
                     OpponentDeadForTracker.shoppingStarted(game: self)
                     BobsBuddyInvoker.instance(gameId: self.gameId, turn: self.turnNumber() - 1)?.startShopping()
-                    let heroPowerIds = self.player.board.filter { x in x.isHeroPower }.compactMap { x in x.cardId }
+                    let heroPowers = self.player.board.filter { x in x.isHeroPower }
+                    let heroPowerIds = heroPowers.compactMap { x in x.cardId }
                     let trinketIds = self.player.trinkets.compactMap({ x in x.cardId })
                     self.battlegroundsMinionsOnHeroPowers(heroPowerIds)
+                    self.windowManager.rootOverlay?.viewModel.battlegroundsHeroGuides.onHeroPowers(heroPowers)
                     self.battlegroundsMinionsOnTrinkets(trinketIds)
-                    if #available(macOS 10.15, *) {
-                        // From here until combat, the board the Inspiration panel
-                        // sends alongside a key minion is the live one.
-                        self.windowManager.rootOverlay?.viewModel.battlegroundsInspiration.onShoppingStart()
-                        // OnBattlegroundsShoppingStart also reveals the Tavern
-                        // Pinning shop markers; both combat-setup transitions
-                        // hide them again (see TagChangeActions).
-                        self.windowManager.rootOverlay?.viewModel.battlegroundsMinionPinning.setShopVisible(true)
-                    }
+                    // From here until combat, the board the Inspiration panel
+                    // sends alongside a key minion is the live one.
+                    self.windowManager.rootOverlay?.viewModel.battlegroundsInspiration.onShoppingStart()
+                    // OnBattlegroundsShoppingStart also reveals the Tavern
+                    // Pinning shop markers; both combat-setup transitions
+                    // hide them again (see TagChangeActions).
+                    self.windowManager.rootOverlay?.viewModel.battlegroundsMinionPinning.setShopVisible(true)
                 }
             }
 
@@ -2836,8 +2921,10 @@ class Game: NSObject, PowerEventHandler {
         // GameEventHandler's opponent-turn branch: shopping is over, so the
         // Inspiration panel freezes the board it will keep sending for the rest
         // of this turn. Solo only, as in HDT - a duos board changes hands.
-        if player == .opponent && !isInMenu && isBattlegroundsSoloMatch() {
-            if #available(macOS 10.15, *) {
+        if player == .opponent && !isInMenu && isBattlegroundsMatch() {
+            windowManager.rootOverlay?.viewModel.battlegroundsHeroPowerPicking.reset()
+
+            if isBattlegroundsSoloMatch() {
                 DispatchQueue.main.async {
                     self.windowManager.rootOverlay?.viewModel.battlegroundsInspiration.onShoppingEnd()
                 }
@@ -2858,6 +2945,26 @@ class Game: NSObject, PowerEventHandler {
         handleIncidiusEndOfTurn(isOpponent: true, turn: turn)
     }
     
+    // "Battlecry: Reduce the Cost of a card in your hand by (5). This continues
+    // to the left and right with (1) less reduction." The chosen card is the
+    // CARD_TARGET, and "left and right" is distance in hand positions.
+    private func handleMotherCostReduction(_ entity: Entity) {
+        guard entity.cardId == CardIds.Collectible.Neutral.MOTHER, entity.has(tag: .card_target) else {
+            return
+        }
+        guard let target = entities[entity[.card_target]] else {
+            return
+        }
+
+        let targetZonePos = target.zonePosition
+        for handCard in opponent.hand where handCard.id != entity.id {
+            let reduction = 5 - abs(handCard.zonePosition - targetZonePos)
+            if reduction > 0 {
+                handCard.info.costReduction += reduction
+            }
+        }
+    }
+
     func handleThaurissanCostReduction() {
         let thaurissans = opponent.board.filter { x in
             (x.cardId == CardIds.Collectible.Neutral.EmperorThaurissan || x.cardId == CardIds.Collectible.Neutral.EmperorThaurissanWONDERS) && !x.has(tag: .silenced)
@@ -2966,6 +3073,19 @@ class Game: NSObject, PowerEventHandler {
     
     func isConstructedMatch() -> Bool {
         return currentGameType == .gt_ranked || currentGameType == .gt_casual || currentGameType == .gt_vs_friend || currentGameType == .gt_vs_ai 
+    }
+
+    // The matches a mulligan guide runs in: HDT's
+    // `IsConstructedMatch || IsFriendlyMatch || IsArenaMatch`, where its own
+    // IsConstructedMatch is ranked, casual and friendly only.
+    //
+    // Deliberately not isConstructedMatch(), which HSTracker widened to take
+    // practice mode as well so the trackers work there. HSReplay has no
+    // aggregated mulligan data for BGT_VS_AI, so a practice game's request comes
+    // back with a win rate on hardly any card - HDT never asks for one.
+    var isMulliganGuideMatch: Bool {
+        return currentGameType == .gt_ranked || currentGameType == .gt_casual
+            || currentGameType == .gt_vs_friend || isArenaMatch || isMulliganGV2BrawlOverride
     }
     
     // Mirrors HDT's GameV2.IsBattlegroundsHeroPickingDone: the player's own
@@ -3262,8 +3382,31 @@ class Game: NSObject, PowerEventHandler {
         }
     }
     
-    @available(macOS 10.15.0, *)
-    private func getBattlegroundsHeroPickStats() async -> BattlegroundsHeroPickStats? {
+    private var initialBattlegroundsHeroPickRequest: Task<Void, Never>?
+
+    // HDT writes this straight into CurrentGameStats, which HSTracker only
+    // builds once the game is over, so it is kept here until then.
+    private var battlegroundsHeroSelectionRating: (gameId: String, rating: Int)?
+
+    // conceding during hero selection skips STATE COMPLETE, and the rating is gone once the end screen is left
+    private func pollBattlegroundsHeroSelectionRating() async {
+        let currentGameId = gameId
+        while currentGameId == gameId && !isInMenu && (gameEntity?[.turn] ?? 0) == 0 {
+            if let data = MirrorHelper.getBattlegroundsRatingChange() {
+                battlegroundsHeroSelectionRating = (currentGameId, data.ratingNew.intValue)
+                return
+            }
+            await Task.sleep(milliseconds: 500)
+        }
+    }
+
+    private func cacheInitialBattlegroundsHeroPickParams(_ heroDbfIds: [Int]) async {
+        if let availableRaces = try? await BattlegroundsUtils.waitForAvailableRaces() {
+            cacheBattlegroundsHeroPickParams(heroDbfIds, availableRaces)
+        }
+    }
+
+    private func getBattlegroundsHeroPickStats(paramsReady: Task<Void, Never>? = nil, parameters: BattlegroundsHeroPickStatsParams? = nil) async -> BattlegroundsHeroPickStats? {
         if spectator {
             return nil
         }
@@ -3278,12 +3421,15 @@ class Game: NSObject, PowerEventHandler {
             return nil
         }
 
-        let userOwnsTier7 = HSReplayAPI.accountData?.is_tier7 ?? false
-        if !userOwnsTier7 && (Tier7Trial.remainingTrials ?? 0) == 0 {
+        if !Tier7Trial.isAvailable {
             return nil
         }
 
-        let parameters = getBattlegroundsHeroPickParams()
+        if let paramsReady {
+            await paramsReady.value
+        }
+
+        let parameters = parameters ?? getBattlegroundsHeroPickParams()
 
         // Avoid using a trial when we can't get the api params anyway.
         guard let parameters else {
@@ -3292,18 +3438,12 @@ class Game: NSObject, PowerEventHandler {
             return nil
         }
 
-        // Use a trial if we can
-        var token: String?
-        if !userOwnsTier7 {
-            if let acc = MirrorHelper.getAccountId() {
-                token = await Tier7Trial.activate(hi: acc.hi.int64Value, lo: acc.lo.int64Value)
-            }
-            if token == nil {
-                // FIXME: add
-                //throw new HeroPickingException("Unable to get trial token")
-                return nil
-            }
+        guard let access = await Tier7Trial.getAccess() else {
+            // FIXME: add
+            //throw new HeroPickingException("Unable to start Tier7 trial")
+            return nil
         }
+        let token = access.trialToken
 
 #if(DEBUG)
         logger.debug("Fetching Battlegrounds Hero Pick stats with parameters=\(parameters)...")
@@ -3313,7 +3453,7 @@ class Game: NSObject, PowerEventHandler {
 
         let isDuos = isBattlegroundsDuosMatch()
         
-        let stats = (token != nil && !userOwnsTier7) ?
+        let stats = token != nil ?
             // trial
             isDuos ? await HSReplayAPI.getTier7DuosHeroPickStats(token: token, parameters: parameters) : await HSReplayAPI.getTier7HeroPickStats(token: token, parameters: parameters) :
             // tier 7
@@ -3324,27 +3464,39 @@ class Game: NSObject, PowerEventHandler {
             //throw new HeroPickingException("Invalid server response")
         }
 
+        // Echo the ref on subsequent requests (rerolls)
+        if let heroPickRef = stats?.hero_pick_ref {
+            _battlegroundsHeroPickStatsParams?.hero_pick_ref = heroPickRef
+        }
+
         return stats
     }
     
     private var battlegroundsHeroPickingLatch = 0
     
-    @available(macOS 10.15.0, *) @MainActor
+    @MainActor
     private func refreshBattlegroundsHeroPickStats() async {
         let heroes = player.playerEntities.filter { x in x.isHero && (x.has(tag: .bacon_hero_can_be_drafted) || x.has(tag: .bacon_skin)) && !x.has(tag: .bacon_locked_mulligan_hero) }
 
         // refresh the offered heroes
-        snapshotBattlegroundsOfferedHeroes(heroes)
-        cacheBattlegroundsHeroPickParams(true)
+        let offeredHeroIds = snapshotBattlegroundsOfferedHeroes(heroes)
+        updateBattlegroundsHeroPanel(offeredHeroIds, windowManager.rootOverlay?.viewModel.battlegroundsNotifications.parameters)
 
-        defer {
-            battlegroundsHeroPickingLatch -= 1
-        }
-        
         battlegroundsHeroPickingLatch += 1
         let latchOut = battlegroundsHeroPickingLatch
-        var battlegroundsHeroPickStats: BattlegroundsHeroPickStats?
-        battlegroundsHeroPickStats = await getBattlegroundsHeroPickStats()
+
+        // reroll params build on the initial params and echo the ref from its response
+        if let initialRequest = initialBattlegroundsHeroPickRequest {
+            await initialRequest.value
+        }
+
+        // another reroll has happened while waiting, leave the request to that one
+        if latchOut != battlegroundsHeroPickingLatch {
+            return
+        }
+
+        cacheBattlegroundsHeroRerollParams()
+        let battlegroundsHeroPickStats = await getBattlegroundsHeroPickStats()
 
         // another task has updated them since (fast reroll)
         if latchOut != battlegroundsHeroPickingLatch {
@@ -3352,58 +3504,62 @@ class Game: NSObject, PowerEventHandler {
         }
 
         // the stats are no longer relevant
-        if gameEntity?[.step] ?? 0 > Step.begin_mulligan.rawValue || isInMenu || windowManager.battlegroundsHeroPicking.viewModel.heroStats == nil {
+        if gameEntity?[.step] ?? 0 > Step.begin_mulligan.rawValue || isInMenu {
             return
         }
 
-        if let stats = battlegroundsHeroPickStats {
-            let heroIds = heroes.sorted(by: { (a, b) -> Bool in return a.zonePosition < b.zonePosition }).compactMap { x in x.card.dbfId }
+        if let stats = battlegroundsHeroPickStats, let heroIds = battlegroundsHeroPickState.offeredHeroDbfIds {
+            updateBattlegroundsHeroPanel(heroIds, stats.toast.parameters)
+
+            if windowManager.rootOverlay?.viewModel.battlegroundsHeroPicking.heroStats == nil {
+                return
+            }
+
             DispatchQueue.main.async { [self] in
                 self.showBattlegroundsHeroPickingStats(heroIds.compactMap({ dbfId in stats.data.first { x in x.hero_dbf_id == dbfId }}), stats.toast.parameters, stats.toast.min_mmr, stats.toast.anomaly_adjusted ?? false)
-                self.showBattlegroundsHeroPanel(heroIds, self.isBattlegroundsDuosMatch(), stats.toast.parameters)
             }
         }
     }
     
     public func handleBattlegroundsHeroReroll(entity: Entity, oldCardId: String?) {
         if isBattlegroundsMatch() {
-            if #available(macOS 10.15, *) {
-                Task.detached { @MainActor in
-                    if let cardId = oldCardId, let theDbfId = Cards.by(cardId: cardId)?.dbfId {
-                        self.windowManager.battlegroundsHeroPicking.viewModel.invalidateSingleHeroStats(theDbfId)
-                    }
-                    await self.refreshBattlegroundsHeroPickStats()
+            Task.detached { @MainActor in
+                if let cardId = oldCardId, let theDbfId = Cards.by(cardId: cardId)?.dbfId {
+                    self.windowManager.rootOverlay?.viewModel.battlegroundsHeroPicking.invalidateSingleHeroStats(theDbfId)
                 }
+                await self.refreshBattlegroundsHeroPickStats()
             }
         }
     }
     
     private var _battlegroundsHeroPickStatsParams: BattlegroundsHeroPickStatsParams?
     
-    func cacheBattlegroundsHeroPickParams(_ isReroll: Bool) {
-        if let _battlegroundsHeroPickStatsParams {
-            // Already set? Probably a reroll - just update the hero dbf ids
-            guard let newHeroDbfIds = battlegroundsHeroPickState.offeredHeroDbfIds else {
-                return
-            }
+    func cacheBattlegroundsHeroPickParams(_ heroDbfIds: [Int], _ availableRaces: [Race]) {
+        _battlegroundsHeroPickStatsParams = BattlegroundsHeroPickStatsParams(hero_dbf_ids: heroDbfIds, minion_types: availableRaces.compactMap { x in Int(Race.allCases.firstIndex(of: x)!) }, anomaly_dbf_id: BattlegroundsUtils.getBattlegroundsAnomalyDbfId(game: gameEntity), deity_dbf_id: BattlegroundsUtils.getBattlegroundsDeityDbfId(game: gameEntity), game_language: "\(Settings.hearthstoneLanguage ?? .enUS)", battlegrounds_rating: battlegroundsRatingInfo?.rating.intValue, is_reroll: false)
+    }
 
-            self._battlegroundsHeroPickStatsParams = BattlegroundsHeroPickStatsParams(hero_dbf_ids: newHeroDbfIds, minion_types: _battlegroundsHeroPickStatsParams.minion_types, anomaly_dbf_id: BattlegroundsUtils.getBattlegroundsAnomalyDbfId(game: gameEntity), game_language: "\(Settings.hearthstoneLanguage ?? .enUS)", battlegrounds_rating: battlegroundsRatingInfo?.rating.intValue, is_reroll: isReroll)
+    func cacheBattlegroundsHeroRerollParams() {
+        guard let _battlegroundsHeroPickStatsParams else {
             return
         }
 
-        guard let availableRaces else {
+        guard let newHeroDbfIds = battlegroundsHeroPickState.offeredHeroDbfIds else {
             return
         }
 
-        guard let heroDbfIds = battlegroundsHeroPickState.offeredHeroDbfIds else {
-            return
-        }
-
-        _battlegroundsHeroPickStatsParams = BattlegroundsHeroPickStatsParams(hero_dbf_ids: heroDbfIds, minion_types: availableRaces.compactMap { x in Int(Race.allCases.firstIndex(of: x)!) }, anomaly_dbf_id: BattlegroundsUtils.getBattlegroundsAnomalyDbfId(game: gameEntity), game_language: "\(Settings.hearthstoneLanguage ?? .enUS)", battlegrounds_rating: battlegroundsRatingInfo?.rating.intValue, is_reroll: isReroll)
+        self._battlegroundsHeroPickStatsParams = BattlegroundsHeroPickStatsParams(hero_dbf_ids: newHeroDbfIds, minion_types: _battlegroundsHeroPickStatsParams.minion_types, anomaly_dbf_id: BattlegroundsUtils.getBattlegroundsAnomalyDbfId(game: gameEntity), deity_dbf_id: BattlegroundsUtils.getBattlegroundsDeityDbfId(game: gameEntity), game_language: "\(Settings.hearthstoneLanguage ?? .enUS)", battlegrounds_rating: battlegroundsRatingInfo?.rating.intValue, is_reroll: true, hero_pick_ref: _battlegroundsHeroPickStatsParams.hero_pick_ref)
     }
     
     private func getBattlegroundsHeroPickParams() -> BattlegroundsHeroPickStatsParams? {
         return _battlegroundsHeroPickStatsParams
+    }
+
+    func getBattlegroundsHeroPowerPickParams(heroDbfId: Int, heroPowerDbfIds: [Int]) -> BattlegroundsHeroPickStatsParams? {
+        guard let availableRaces else {
+            return nil
+        }
+
+        return BattlegroundsHeroPickStatsParams(hero_dbf_ids: [heroDbfId], hero_power_dbf_ids: heroPowerDbfIds, minion_types: availableRaces.compactMap { x in Race.allCases.firstIndex(of: x) }, anomaly_dbf_id: BattlegroundsUtils.getBattlegroundsAnomalyDbfId(game: gameEntity), deity_dbf_id: BattlegroundsUtils.getBattlegroundsDeityDbfId(game: gameEntity), game_language: "\(Settings.hearthstoneLanguage ?? .enUS)", battlegrounds_rating: currentBattlegroundsRating, is_reroll: false, hero_pick_ref: _battlegroundsHeroPickStatsParams?.hero_pick_ref)
     }
     
     private var _battlegroundsHeroPickState: BattlegroundsHeroPickState?
@@ -3417,8 +3573,9 @@ class Game: NSObject, PowerEventHandler {
         return state
     }
     
-    func snapshotBattlegroundsOfferedHeroes(_ heroes: [Entity]) {
-        _ = battlegroundsHeroPickState.snapshotOfferedHeroes(heroes)
+    @discardableResult
+    func snapshotBattlegroundsOfferedHeroes(_ heroes: [Entity]) -> [Int] {
+        return battlegroundsHeroPickState.snapshotOfferedHeroes(heroes)
     }
     @discardableResult
     func snapshotBattlegroundsHeroPick() -> Int? {
@@ -3427,21 +3584,33 @@ class Game: NSObject, PowerEventHandler {
     
     @MainActor
     private func showBattlegroundsHeroPickingStats(_ heroStats: [BattlegroundsHeroPickStats.BattlegroundsSingleHeroPickStats], _ parameters: [String: String]?, _ minMmr: Int?, _ anomalyAdjusted: Bool) {
-        if #available(macOS 10.15, *) {
-            Task.detached {
-                await self.windowManager.battlegroundsHeroPicking.viewModel.setHeroStats(stats: heroStats, parameters: parameters, minMmr: minMmr, anomalyadjusted: anomalyAdjusted)
-            }
-        }
+        windowManager.rootOverlay?.viewModel.battlegroundsHeroPicking.setHeroStats(stats: heroStats, parameters: parameters, minMmr: minMmr, anomalyadjusted: anomalyAdjusted)
     }
     
-    @available(macOS 10.15.0, *)
-    private func waitForMulliganStart(_ timeout: Int = 60) async {
+    /// HDT's `WaitForMulliganStart`, with the answer handed back rather than
+    /// dropped: true when the mulligan is up and waiting for the player, false
+    /// when it is already over (or the game has left for the menu).
+    ///
+    /// The caller has to know, because everything before this point - the guide
+    /// request in particular - is an `await` of its own. A slow round trip can
+    /// land after the player has already confirmed, and by then
+    /// `handlePlayerMulliganDone` has run its cleanup: publishing the guide at
+    /// that point puts it back up over a board that is already being played,
+    /// with nothing left to take it down until `handleTurnStart`'s fallback
+    /// fires, a full opponent turn later.
+    private func waitForMulliganStart(_ timeout: Int = 60) async -> Bool {
         for _ in 0 ..< 16*60*timeout {
             if isInMenu || (gameEntity?[.step] ?? 0) > Step.begin_mulligan.rawValue {
-                return
+                return false
+            }
+            // The player confirming is what starts handlePlayerMulliganDone, so
+            // this is the point past which nothing may be published - the step
+            // above does not advance until the opponent has confirmed too.
+            if (playerEntity?[.mulligan_state] ?? 0) >= Mulligan.done.rawValue {
+                return false
             }
             if MirrorHelper.isMulliganWaitingForUserInput() {
-                break
+                return true
             }
             do {
                 try await Task.sleep(nanoseconds: 16_000_000)
@@ -3449,17 +3618,75 @@ class Game: NSObject, PowerEventHandler {
                 logger.error(error)
             }
         }
+        return false
     }
     
-    @available(macOS 10.15.0, *) @MainActor
+    // the game only requests the pool from the server once the match has initialized
+    private func loadBattlegroundsMinionPool() async {
+        for _ in 0 ..< 60 {
+            if isInMenu {
+                return
+            }
+            if let pool = BattlegroundsDbSingleton.tryLoadMinionPool() {
+                await MainActor.run {
+                    self.windowManager.rootOverlay?.viewModel.onBattlegroundsMinionPoolLoaded()
+                }
+                postBattlegroundsTavernPoolObservation(pool)
+                return
+            }
+            await Task.sleep(milliseconds: 500)
+        }
+        logger.warning("Battlegrounds minion pool was not available, falling back to the assembled database")
+    }
+
+    // HDT gates this on Config.GoogleAnalytics, its usage statistics switch;
+    // HSTracker's is isTelemetryEnabled.
+    private func postBattlegroundsTavernPoolObservation(_ pool: MirrorBattlegroundsMinionPool) {
+        if !AppDelegate.isTelemetryEnabled || spectator {
+            return
+        }
+
+        guard let remoteConfig = RemoteConfig.data?.battlegrounds_tavern_pool, !(remoteConfig.disabled ?? false),
+              Sampling.shouldSample(remoteConfig.sampling ?? 0) else {
+            return
+        }
+
+        let parameters = BattlegroundsTavernPoolObservationParams(
+            game_type: BnetGameType.getBnetGameType(gameType: currentGameType, format: currentFormat).rawValue,
+            battlegrounds_rating: currentBattlegroundsRating,
+            player_region: currentRegion != .unknown ? Region.toBnetRegion(region: currentRegion) : nil,
+            minion_types: (availableRaces ?? []).map { Race.lookup($0) }.sorted(),
+            anomaly_dbf_id: BattlegroundsUtils.getBattlegroundsAnomalyDbfId(game: gameEntity),
+            deity_dbf_id: BattlegroundsUtils.getBattlegroundsDeityDbfId(game: gameEntity),
+            hearthstone_build: buildNumber > 0 ? buildNumber : nil,
+            tavern_guide_pool: pool.cards.map { entry in
+                BattlegroundsTavernPoolObservationParams.TavernGuidePoolEntry(
+                    dbf_id: entry.dbfId,
+                    tier: entry.tier,
+                    card_type: entry.cardType,
+                    minion_types: entry.minionTypes.map { $0.intValue },
+                    banned: entry.banned)
+            },
+            server_minion_data: pool.serverMinionData.map { data in
+                BattlegroundsTavernPoolObservationParams.ServerMinionDataEntry(
+                    dbf_id: data.dbfId,
+                    script_data_num_1: data.scriptDataNum1,
+                    script_data_num_2: data.scriptDataNum2,
+                    tech_level: data.techLevel)
+            })
+        HSReplayAPI.postBattlegroundsTavernPoolObservation(parameters: parameters)
+    }
+
+    @MainActor
     private func handleBattlegroundsStart() async {
         Watchers.battlegroundsLeaderboardWatcher.run()
         Watchers.battlegroundsLobbyInfoWatcher.run()
         OpponentDeadForTracker.reset()
-        if #available(macOS 10.15, *) {
-            await MainActor.run {
-                self.windowManager.rootOverlay?.viewModel.battlegroundsInspiration.reset()
-            }
+        await MainActor.run {
+            self.windowManager.rootOverlay?.viewModel.battlegroundsInspiration.reset()
+        }
+        Task.detached {
+            await self.loadBattlegroundsMinionPool()
         }
         var heroes = [Entity]()
         for _ in 0 ..< 10 {
@@ -3472,14 +3699,7 @@ class Game: NSObject, PowerEventHandler {
 
         await Task.sleep(milliseconds: 500)
         
-        var counter = 0
-        while availableRaces == nil && counter < 5 {
-            await Task.sleep(milliseconds: 500)
-            counter += 1
-        }
-        
-        windowManager.battlegroundsSession.update()
-        windowManager.battlegroundsSession.updateScaling()
+        updateBattlegroundsSessionPanel()
         
         if isBattlegroundsDuosMatch() {
             Watchers.battlegroundsTeammateBoardStateWatcher.run()
@@ -3489,22 +3709,38 @@ class Game: NSObject, PowerEventHandler {
             return
         }
 
-        snapshotBattlegroundsOfferedHeroes(heroes)
-        cacheBattlegroundsHeroPickParams(false)
+        if !spectator {
+            Task.detached {
+                await self.pollBattlegroundsHeroSelectionRating()
+            }
+        }
 
-        let heroIds = heroes.sorted(by: { (a, b) -> Bool in a.zonePosition < b.zonePosition }).compactMap { x in x.card.dbfId }
-            
-        async let statsTask = getBattlegroundsHeroPickStats()
+        var heroIds = snapshotBattlegroundsOfferedHeroes(heroes)
+        let heroPickParamsTask = Task { await self.cacheInitialBattlegroundsHeroPickParams(heroIds) }
+        initialBattlegroundsHeroPickRequest = heroPickParamsTask
+
+        let statsTask = Task { await self.getBattlegroundsHeroPickStats(paramsReady: heroPickParamsTask) }
+        initialBattlegroundsHeroPickRequest = Task { _ = await statsTask.value }
                 
-        // Wait for the mulligan to be ready
-        await waitForMulliganStart()
+        // Wait for the mulligan to be ready. Unlike the constructed guides, the
+        // hero panel is put up from here whether or not the pick is still open -
+        // handleBattlegroundsStart runs before the hero pick, not after it.
+        _ = await waitForMulliganStart()
         
         async let waitAndAppear: () = Task.sleep(milliseconds: 500)
         
         var battlegroundsHeroPickStats: BattlegroundsHeroPickStats?
         
-        let (finalResults, _) = await (statsTask, waitAndAppear)
+        let (finalResults, _) = await (statsTask.value, waitAndAppear)
         battlegroundsHeroPickStats = finalResults
+
+        // the game ended while the params were waiting for races
+        if isInMenu {
+            return
+        }
+
+        // the stats were requested for the initial heroes, some may have been rerolled since
+        heroIds = battlegroundsHeroPickState.offeredHeroDbfIds ?? heroIds
             
         var toastParams: [String: String]?
             
@@ -3720,6 +3956,8 @@ class Game: NSObject, PowerEventHandler {
 
     func opponentPlay(entity: Entity, cardId: String?, from: Int, turn: Int) {
         opponent.play(entity: entity, turn: turn)
+        
+        handleMotherCostReduction(entity)
         
         predictFabled(entity)
 
@@ -3957,10 +4195,8 @@ class Game: NSObject, PowerEventHandler {
     
     func handleQuestRewardDatabaseId(id: Int, value: Int) {
         if isBattlegroundsMatch(), let entity = entities[id], entity.isControlled(by: player.id) {
-            if #available(macOS 10.15, *) {
-                Task.detached {
-                    await self.windowManager.battlegroundsQuestPicking.viewModel.onBattlegroundsQuest(questEntity: entity)
-                }
+            Task.detached {
+                await self.windowManager.rootOverlay?.viewModel.battlegroundsQuestPicking.onBattlegroundsQuest(questEntity: entity)
             }
         }
     }
@@ -4031,110 +4267,90 @@ class Game: NSObject, PowerEventHandler {
     
     @MainActor
     func showMulliganGuideStats(stats: [SingleCardStats], maxRank: Int, selectedParams: [String: String?]?) {
-        windowManager.constructedMulliganGuide.viewModel.setMulliganData(stats: stats, maxRank: maxRank, selectedParams: selectedParams)
+        windowManager.rootOverlay?.viewModel.mulliganGuide.setMulliganData(stats: stats, maxRank: maxRank, selectedParams: selectedParams)
     }
     
+    // HDT's OverlayWindow.HideMulliganGuideStats, which resets *both* guide view
+    // models rather than only the one the mulligan started with - the game type
+    // can still resolve while the mulligan is up, and with it which of the two
+    // isV2Mulligan picks, so hiding only one leaves the other on screen.
     @MainActor
     func hideMulliganGuideStats() {
-        windowManager.constructedMulliganGuide.viewModel.reset()
+        windowManager.rootOverlay?.viewModel.mulliganGuide.reset()
+        windowManager.rootOverlay?.viewModel.mulliganGuideV2.reset()
     }
     
     func handleBeginMulligan() {
         if isBattlegroundsMatch() {
-            if #available(macOS 10.15, *) {
-                Task.detached {
-                    await self.handleBattlegroundsStart()
-                }
+            Task.detached {
+                await self.handleBattlegroundsStart()
             }
-        } else if isConstructedMatch() || isFriendlyMatch || isArenaMatch {
-            if #available(macOS 10.15, *) {
-                Task.detached {
-                    await self.handleHearthstoneMulliganPhase()
-                }
+        } else if isMulliganGuideMatch {
+            Task.detached {
+                await self.handleHearthstoneMulliganPhase()
             }
         }
     }
     
-    @available(macOS 10.15.0, *) @MainActor
+    @MainActor
     func handlePlayerMulliganDone() async {
         if isBattlegroundsMatch() {
             let pickedHeroDbfId = snapshotBattlegroundsHeroPick()
             windowManager.rootOverlay?.viewModel.battlegroundsHeroGuides.selectHero(dbfId: pickedHeroDbfId)
             hideBattlegroundsHeroPanel()
             hideBattlegroundsTimewarpPanel()
-            windowManager.battlegroundsHeroPicking.viewModel.reset()
-            windowManager.battlegroundsSession.hideCompStatsOnError()
-        } else if isConstructedMatch() || isFriendlyMatch || isArenaMatch {
+            windowManager.rootOverlay?.viewModel.battlegroundsHeroPicking.reset()
+            windowManager.rootOverlay?.viewModel.battlegroundsSession.hideCompStatsOnError()
+        } else if isMulliganGuideMatch {
             hideMulliganToast()
             
             let openingHand = snapshotOpeningHand()
 
-            if isV2Mulligan {
-                if Settings.enableMulliganGV2 {
-                    let numSwappedCards = self.getMulliganSwappedCards()?.count ?? 0
-
-                    let mulliganV2Data = await getMulliganV2Data(isMulliganDone: true)
-                    DispatchQueue.main.async {
-                        self.windowManager.rootOverlay?.viewModel.mulliganGuideV2.updateMulliganDataAfterMulligan(mulliganV2Data)
-                    }
-
-                    // Delay until the cards fly away
-                    do {
-                        try await Task.sleep(nanoseconds: 2_375_000_000 + UInt64(max(1, numSwappedCards)) * 475_000_000)
-                    } catch {
-                        logger.error(error)
-                    }
-
-                    // Wait for the mulligan to be complete (component or animation)
-                    for _ in 0 ..< 7_500 { // 2 minutes
-                        if isInMenu || (gameEntity?[.step] ?? 0) > Step.begin_mulligan.rawValue {
-                            break
-                        }
-                        if (playerEntity?[.mulligan_state] ?? 0) >= Mulligan.done.rawValue && (opponentEntity?[.mulligan_state] ?? 0) >= Mulligan.done.rawValue {
-                            break
-                        }
-                        do {
-                            try await Task.sleep(nanoseconds: 16_000_000)
-                        } catch {
-                            logger.error(error)
-                        }
-                    }
-                    stopMulliganLivePolling()
-                    DispatchQueue.main.async {
-                        self.windowManager.rootOverlay?.viewModel.mulliganGuideV2.reset()
-                    }
-                }
-            } else if let mulliganCardStats, Settings.enableMulliganGuide {
+            // HDT keeps the wait and the cleanup common to both guides and only
+            // branches on isV2 for the one step that differs - re-showing the
+            // stats for the hand the mulligan ended with. Splitting the whole
+            // thing in two, as this used to, meant a mulligan that started on one
+            // guide and finished on the other (isV2Mulligan reads currentGameType,
+            // which the mirror can still be resolving while the mulligan is up)
+            // never reached its cleanup: the guide stayed on screen and the deck
+            // list kept its win rates until the fallback in handleTurnStart fired,
+            // a full opponent turn later.
+            let isV2 = isV2Mulligan
+            if (isV2 || mulliganCardStats != nil) && (Settings.enableMulliganGuide || Settings.enableMulliganGV2) {
                 let numSwappedCards = self.getMulliganSwappedCards()?.count ?? 0
                 if numSwappedCards > 0 {
                     // show the updated cards
                     let dbfIds = openingHand.compactMap { x in x.card.deckbuildingCard.dbfId }
-                    if dbfIds.count > 0 {
-                        DispatchQueue.main.async {
-                            self.showMulliganGuideStats(stats: dbfIds.compactMap { dbfId in
-                                if let l = mulliganCardStats[dbfId] {
-                                    return l
-                                } else {
-                                    return SingleCardStats(dbf_id: dbfId)
-                                }
-                            }, maxRank: mulliganCardStats.count, selectedParams: nil)
+                    if isV2 {
+                        // The hand the mulligan ended with, not the one it was
+                        // offered - see cacheMulliganV2Params.
+                        cacheMulliganV2Params(offeredDbfIds: dbfIds)
+                        if Settings.enableMulliganGV2 {
+                            let mulliganV2Data = await getMulliganV2Data(isMulliganDone: true)
+                            windowManager.rootOverlay?.viewModel.mulliganGuideV2.updateMulliganDataAfterMulligan(mulliganV2Data)
                         }
+                    } else if let mulliganCardStats, dbfIds.count > 0 {
+                        showMulliganGuideStats(stats: dbfIds.compactMap { dbfId in
+                            if let l = mulliganCardStats[dbfId] {
+                                return l
+                            } else {
+                                return SingleCardStats(dbf_id: dbfId)
+                            }
+                        }, maxRank: mulliganCardStats.count, selectedParams: nil)
                     }
                 }
+
                 // Delay until the cards fly away
                 do {
                     try await Task.sleep(nanoseconds: 2_375_000_000 + UInt64(max(1, numSwappedCards)) * 475_000_000)
                 } catch {
                     logger.error(error)
                 }
-                
+
                 // Wait for the mulligan to be complete (component or animation)
                 for _ in 0 ..< 7_500 { // 2 minutes
                     if isInMenu || (gameEntity?[.step] ?? 0) > Step.begin_mulligan.rawValue {
-                        DispatchQueue.main.async {
-                            self.hideMulliganGuideStats()
-                            self.player.mulliganCardStats = nil
-                        }
+                        finishMulliganGuide()
                         return
                     }
                     if (playerEntity?[.mulligan_state] ?? 0) >= Mulligan.done.rawValue && (opponentEntity?[.mulligan_state] ?? 0) >= Mulligan.done.rawValue {
@@ -4146,12 +4362,20 @@ class Game: NSObject, PowerEventHandler {
                         logger.error(error)
                     }
                 }
-                DispatchQueue.main.async {
-                    self.hideMulliganGuideStats()
-                    self.player.mulliganCardStats = nil
-                }
+                finishMulliganGuide()
             }
         }
+    }
+
+    /// The end of HDT's HandlePlayerMulliganDone: both guides come down and the
+    /// deck list drops its win rates (setting `Player.mulliganCardStats` is what
+    /// redraws it, HDT's `Core.UpdatePlayerCards(true)`). The live polling stop is
+    /// HSTracker's own - HDT's MulliganStateWatcher is stopped by the same event.
+    @MainActor
+    private func finishMulliganGuide() {
+        stopMulliganLivePolling()
+        hideMulliganGuideStats()
+        player.mulliganCardStats = nil
     }
     
     func handlePlayerEntityChoices(choice: IHsChoice) {
@@ -4160,21 +4384,23 @@ class Game: NSObject, PowerEventHandler {
             
             // trinket picking
             if let source = entities[choice.sourceEntityId], source[.bacon_is_magic_item_discover] > 0 && offeredEntities.all({ x in x.isBattlegroundsTrinket }) {
-                if #available(macOS 10.15.0, *) {
-                    Task.detached {
-                        await self.handleBattlegroundsTrinketChoice(choice: choice)
-                    }
+                Task.detached {
+                    await self.handleBattlegroundsTrinketChoice(choice: choice)
                 }
             } else if offeredEntities.all({ x in x.isHeroPower }) { // hero power choice
                 let offered = offeredEntities.filter { x in x.isHeroPower }
                 let heroPowerIds = (player.board.filter({ x in x.isHeroPower }) + offered).compactMap({ x in x.card.id })
                 battlegroundsMinionsOnHeroPowers(heroPowerIds)
+
+                if entities[choice.sourceEntityId]?.cardId == CardIds.NonCollectible.Neutral.AdventureTavernBrawl {
+                    Task.detached {
+                        await self.handleBattlegroundsFinleyChoice(offered)
+                    }
+                }
             }
         }
         player.offeredEntityIds = choice.offeredEntityIds ?? [Int]()
-        DispatchQueue.main.async {
-            self.windowManager.playerCountersOverlay.updateVisibleCounters()
-        }
+        updatePlayerCounters()
     }
     
     // MARK: - Battlegrounds tier 7 sources
@@ -4192,30 +4418,49 @@ class Game: NSObject, PowerEventHandler {
     // Always hops to main - these mutate @Published state and several callers
     // run on the log-parsing thread rather than main.
     func battlegroundsMinionsOnHeroPowers(_ heroPowers: [String]) {
-        if #available(macOS 10.15, *) {
-            DispatchQueue.main.async {
-                self.windowManager.rootOverlay?.viewModel.battlegroundsMinionsGuide.onHeroPowers(heroPowers)
-            }
+        DispatchQueue.main.async {
+            self.windowManager.rootOverlay?.viewModel.battlegroundsMinionsGuide.onHeroPowers(heroPowers)
         }
     }
 
     func battlegroundsMinionsOnTrinkets(_ trinkets: [String]) {
-        if #available(macOS 10.15, *) {
-            DispatchQueue.main.async {
-                self.windowManager.rootOverlay?.viewModel.battlegroundsMinionsGuide.onTrinkets(trinkets)
-            }
+        DispatchQueue.main.async {
+            self.windowManager.rootOverlay?.viewModel.battlegroundsMinionsGuide.onTrinkets(trinkets)
         }
     }
 
     func battlegroundsMinionsOnQuests(_ quests: [String]) {
-        if #available(macOS 10.15, *) {
-            DispatchQueue.main.async {
-                self.windowManager.rootOverlay?.viewModel.battlegroundsMinionsGuide.onQuests(quests)
-            }
+        DispatchQueue.main.async {
+            self.windowManager.rootOverlay?.viewModel.battlegroundsMinionsGuide.onQuests(quests)
         }
     }
 
-    @available(macOS 10.15.0, *) @MainActor
+    private func handleBattlegroundsFinleyChoice(_ offeredHeroPowers: [Entity]) async {
+        guard let heroDbfId = player.hero?.card.dbfId else {
+            return
+        }
+
+        let heroPowerDbfIds = offeredHeroPowers.map { x in x.card.dbfId }
+
+        guard let parameters = getBattlegroundsHeroPowerPickParams(heroDbfId: heroDbfId, heroPowerDbfIds: heroPowerDbfIds) else {
+            return
+        }
+
+        // HDT shows the disabled and error messages from here, but the panel is
+        // only visible once there are stats to show, so neither is ever seen.
+        guard let stats = await getBattlegroundsHeroPickStats(parameters: parameters) else {
+            return
+        }
+
+        // the choice was completed while the stats were loading
+        if !offeredHeroPowers.all({ x in player.offeredEntityIds.contains(x.id) }) {
+            return
+        }
+
+        windowManager.rootOverlay?.viewModel.battlegroundsHeroPowerPicking.setHeroPowerStats(heroPowerDbfIds: heroPowerDbfIds, stats: stats.data, parameters: stats.toast.parameters, minMmr: stats.toast.min_mmr, anomalyAdjusted: stats.toast.anomaly_adjusted ?? false)
+    }
+
+    @MainActor
     func handleBattlegroundsTrinketChoice(choice: IHsChoice) async {
         let offeredEntities = choice.offeredEntityIds?.compactMap { id in entities[id] } ?? [Entity]()
 
@@ -4226,10 +4471,10 @@ class Game: NSObject, PowerEventHandler {
         let result = await getTrinketPickStats(choice: choice)
         if let result, !isTrinketChoiceComplete(choiceId: choice.id) {
             let data = offeredEntities.compactMap({ entity in result.data?.first { x in x.trinket_dbf_id == entity.card.dbfId }})
-            windowManager.battlegroundsTrinketPicking.viewModel.setTrinketStats(data)
+            windowManager.rootOverlay?.viewModel.battlegroundsTrinketPicking.setTrinketStats(data)
         }
         player.offeredEntityIds = choice.offeredEntityIds ?? [Int]()
-        windowManager.playerCountersOverlay.updateVisibleCounters()
+        updatePlayerCounters()
 
     }
     
@@ -4247,7 +4492,6 @@ class Game: NSObject, PowerEventHandler {
         return state.chosenTrinketDbfId != nil
     }
     
-    @available(macOS 10.15.0, *)
     private func getTrinketPickStats(choice: IHsChoice) async -> BattlegroundsTrinketPickStats? {
         if spectator {
             return nil
@@ -4265,12 +4509,12 @@ class Game: NSObject, PowerEventHandler {
             return nil
         }
         
-        let userOwnsTier7 = HSReplayAPI.accountData?.is_tier7 ?? false
-        if !userOwnsTier7 && Tier7Trial.token == nil {
+        // trinkets are offered after the mulligan, so this only continues a trial from hero picking
+        guard let access = await Tier7Trial.getAccess() else {
             return nil
         }
         
-        if let token = Tier7Trial.token {
+        if let token = access.trialToken {
             return await HSReplayAPI.getTier7TrinketPickStats(token: token, parameters: requestParams)
         } else {
             return await HSReplayAPI.getTier7TrinketPickStats(parameters: requestParams)
@@ -4297,7 +4541,7 @@ class Game: NSObject, PowerEventHandler {
             return nil
         }
         
-        let parameters = BattlegroundsTrinketPickParams(hero_dbf_id: heroCard.dbfId, hero_power_dbf_ids: player.pastHeroPowers.compactMap({ x in Cards.by(cardId: x)?.dbfId }), minion_types: availableRaces.compactMap { x in Int(Race.allCases.firstIndex(of: x)!) }, anomaly_dbf_id: BattlegroundsUtils.getBattlegroundsAnomalyDbfId(game: gameEntity), turn: turnNumber(), source_dbf_id: sourceEntity.card.dbfId, offered_trinkets: offeredTrinkets, game_language: "\(Settings.hearthstoneLanguage ?? .enUS)", game_type: BnetGameType.getBnetGameType(gameType: currentGameType, format: currentFormat).rawValue, battlegrounds_rating: currentBattlegroundsRating)
+        let parameters = BattlegroundsTrinketPickParams(hero_dbf_id: heroCard.dbfId, hero_power_dbf_ids: player.pastHeroPowers.compactMap({ x in Cards.by(cardId: x)?.dbfId }), minion_types: availableRaces.compactMap { x in Int(Race.allCases.firstIndex(of: x)!) }, anomaly_dbf_id: BattlegroundsUtils.getBattlegroundsAnomalyDbfId(game: gameEntity), deity_dbf_id: BattlegroundsUtils.getBattlegroundsDeityDbfId(game: gameEntity), turn: turnNumber(), source_dbf_id: sourceEntity.card.dbfId, offered_trinkets: offeredTrinkets, game_language: "\(Settings.hearthstoneLanguage ?? .enUS)", game_type: BnetGameType.getBnetGameType(gameType: currentGameType, format: currentFormat).rawValue, battlegrounds_rating: currentBattlegroundsRating)
         return parameters
     }
     
@@ -4317,8 +4561,199 @@ class Game: NSObject, PowerEventHandler {
         state.pickTrinket(trinket: chosen)
     }
     
-    func setChoicesVisible(_ choicesVisible: Bool) {
-        windowManager.battlegroundsTrinketPicking.viewModel.choicesVisible = choicesVisible
+    // The Battlegrounds choices whose mask is waiting for shopping to start -
+    // see setChoicesVisible below.
+    private var pendingBgsCombatChoices: [String]?
+
+    func setChoicesVisible(_ choicesVisible: Bool, _ isShopChoice: Bool, _ cardIds: [String]?) {
+        windowManager.rootOverlay?.viewModel.battlegroundsTrinketPicking.choicesVisible = choicesVisible
+        windowManager.rootOverlay?.viewModel.battlegroundsHeroPowerPicking.choicesVisible = choicesVisible
+        OverlayOpacityMask.trace("setChoicesVisible visible=\(choicesVisible)"
+                                 + " shop=\(isShopChoice)"
+                                 + " cards=\(cardIds ?? [String]())"
+                                 + " combat=\(isBattlegroundsCombatPhase)"
+                                 + " bgs=\(isBattlegroundsMatch())")
+
+        guard isBattlegroundsMatch() else { return }
+
+        let cardIdList = cardIds ?? [String]()
+        // Shop choices (the Timewarp tavern) look like the regular shop, not
+        // like floating discover cards, so nothing needs cutting away for them.
+        if !choicesVisible || isShopChoice || cardIdList.isEmpty {
+            pendingBgsCombatChoices = nil
+            onMainOverlay { $0.opacityMask.removeMaskedRegion("DiscoverCard") }
+            return
+        }
+
+        // The choices can already be readable while the combat that precedes
+        // them is still playing out, and the game does not draw them until
+        // shopping opens - so the cut-out waits for that (HDT's
+        // OnBattlegroundsShoppingStart).
+        if isBattlegroundsCombatPhase {
+            pendingBgsCombatChoices = cardIdList
+            return
+        }
+
+        pendingBgsCombatChoices = nil
+        applyDiscoverCardMask(cardIdList)
+    }
+
+    func onBattlegroundsShoppingStart() {
+        OverlayOpacityMask.trace("shopping start, pending=\(pendingBgsCombatChoices ?? [String]())")
+        if let pending = pendingBgsCombatChoices {
+            pendingBgsCombatChoices = nil
+            applyDiscoverCardMask(pending)
+        }
+    }
+
+    private func applyDiscoverCardMask(_ cardIds: [String]) {
+        // Cards.any(byId:) for the same reason setCardOpacityMask uses it:
+        // Cards.by(cardId:) drops hero powers and hero skins, and dropping one
+        // here does not just lose a card - it shortens the list the branches
+        // below are decided on and counted from, so an offer holding one would
+        // be drawn a card too narrow, or drawn at all where HDT (whose
+        // GetCardFromId keeps everything) matches no branch and draws nothing.
+        let cards = cardIds.compactMap { Cards.any(byId: $0) }
+
+        OverlayOpacityMask.trace("applyDiscoverCardMask cards=\(cards.map { $0.id })")
+
+        if cards.all({ $0.type == .battleground_trinket }) {
+            let count = cards.count
+            onMainOverlay { $0.setTrinketPickingOpacityMask(zoneSize: count) }
+        } else if cards.all({ $0.type == .minion || $0.type == .battleground_spell || $0.type == .spell }) {
+            let count = cards.count
+            let hasDarkGifts = player.offeredEntities.any { $0[.dark_gift_entity] > 0 }
+            onMainOverlay { $0.setDiscoverCardOpacityMask(zoneSize: count, hasDarkGifts: hasDarkGifts) }
+        }
+    }
+
+    // The opacity mask lives on RootOverlay's view model and is main-thread
+    // only; every caller here arrives off a watcher or the log reader.
+    func onMainOverlay(_ block: @escaping (RootOverlayViewModel) -> Void) {
+        let run = { [weak self] in
+            guard let viewModel = self?.windowManager.rootOverlay?.viewModel else { return }
+            block(viewModel)
+        }
+        if Thread.isMainThread {
+            run()
+        } else {
+            DispatchQueue.main.async(execute: run)
+        }
+    }
+
+    // HDT's Watchers.OnUiChange -> OverlayWindow.SetFriendListOpacityMask. The
+    // friends list slides in over the right of the client, under the overlay.
+    func setFriendListOpacityMask(_ visible: Bool) {
+        onMainOverlay { $0.setFriendListOpacityMask(visible) }
+    }
+
+    // HDT's Watchers.OnAssembleStateChange -> OverlayWindow.SetAssembleOpacityMask. The Assemble
+    // screen covers the board, so the overlay steps aside while it is up.
+    func setAssembleOpacityMask(_ isShowing: Bool) {
+        onMainOverlay { $0.setAssembleOpacityMask(isShowing) }
+    }
+
+    // HDT's Watchers.OnUiChange -> OverlayWindow.SetGameMenuOpacityMask. The
+    // escape menu is drawn centred over the board, under the overlay.
+    func setGameMenuOpacityMask(_ visible: Bool) {
+        onMainOverlay { $0.setGameMenuOpacityMask(visible) }
+    }
+
+    // HDT's Watchers.OnMulliganTooltipChange ->
+    // OverlayWindow.SetHeroPickingTooltipMask.
+    func setHeroPickingTooltipMask(zoneSize: Int, zonePosition: Int, tooltipOnRight: Bool,
+                                   numCards: Int, buddiesEnabled: Bool) {
+        onMainOverlay {
+            $0.setHeroPickingTooltipMask(zoneSize: zoneSize, zonePosition: zonePosition,
+                                         tooltipOnRight: tooltipOnRight, numCards: numCards,
+                                         buddiesEnabled: buddiesEnabled)
+        }
+    }
+
+    // HDT's Watchers.OnDiscoverStateChange -> OverlayWindow.SetTrinketGuidesTrigger.
+    //
+    // Called before setQuestGuidesTrigger below, as in HDT, and it is this one
+    // that resets the shared trigger: the two write the same element there, so
+    // a discover state that is neither leaves it cleared.
+    func setTrinketGuidesTrigger(zoneSize: Int, zonePosition: Int, cardId: String) {
+
+        guard !cardId.isEmpty,
+              let card = Cards.by(cardId: cardId),
+              card.type == .battleground_trinket else {
+            onMainOverlay { $0.battlegroundsDiscoveryGuides.trigger = nil }
+            return
+        }
+
+        let trinketPickWidth = 0.192
+        let leftEdge = 0.122
+        // Confirmed by direct testing: this zonePosition is already
+        // 0-indexed, unlike the unrelated tags used for board trinkets
+        // (RegionDrawer's position-1) and hero picking (zonePosition-1) -
+        // those come off different game state entirely, so their indexing
+        // doesn't carry over here. A prior "fix" that subtracted 1 landed
+        // the trigger one slot to the left of the hovered trinket instead;
+        // this is the same formula HDT's own SetTrinketGuidesTrigger uses.
+        let trinketX = leftEdge + Double(zonePosition) * trinketPickWidth
+
+        let trigger = BattlegroundsDiscoveryGuideTrigger(
+            content: .trinket(dbfId: card.dbfId),
+            x: trinketX,
+            top: 0.28,
+            width: 0.25,
+            height: 0.35,
+            placement: .bottom,
+            verticalOffset: 10,
+            alignsToStart: false)
+        onMainOverlay { $0.battlegroundsDiscoveryGuides.trigger = trigger }
+    }
+
+    // HDT's Watchers.OnDiscoverStateChange -> OverlayWindow.SetQuestGuidesTrigger.
+    //
+    // The entity resolution happens here rather than in the view model because
+    // it reads the game's own entities, as HDT's does from OverlayWindow. Like
+    // HDT's, it leaves the shared trigger alone when it does not apply - the
+    // trinket path above has already cleared it.
+    func setQuestGuidesTrigger(_ state: DiscoverStateArgs) {
+
+        guard let entityId = state.entityId, entityId != 0,
+              let entity = entities[entityId] else { return }
+
+        let questRewardCardId = entity[.quest_reward_database_id]
+        guard let questRewardCard = Cards.by(dbfId: questRewardCardId, collectible: false),
+              questRewardCard.type == .battleground_quest_reward else { return }
+
+        let questPickWidth = 0.270
+        let leftEdge = 0.117
+        let questX = leftEdge + Double(state.zonePosition) * questPickWidth
+
+        // A reward card shown alongside the quest shifts which side the game
+        // puts its own tooltip on.
+        let isRewardCardPresent = Cards.by(dbfId: entity[.bacon_card_dbid_reward], collectible: false) != nil
+        let isGameTooltipRight = isRewardCardPresent
+            ? state.zonePosition + 1 == state.zoneSize
+            : state.zonePosition == 0
+
+        let trigger = BattlegroundsDiscoveryGuideTrigger(
+            content: .questReward(dbfId: questRewardCard.dbfId),
+            x: questX,
+            top: 0.22,
+            width: 0.30,
+            height: 0.55,
+            placement: isGameTooltipRight ? .right : .left,
+            verticalOffset: 32,
+            alignsToStart: true)
+        onMainOverlay { $0.battlegroundsDiscoveryGuides.trigger = trigger }
+    }
+
+    // HDT's Watchers.OnMulliganTooltipChange ->
+    // OverlayWindow.SetHeroGuidesTrigger.
+    func setHeroGuidesTrigger(zoneSize: Int, zonePosition: Int, tooltipOnRight: Bool,
+                              cards: [String], buddiesEnabled: Bool) {
+        onMainOverlay {
+            $0.battlegroundsHeroGuides.setTrigger(zoneSize: zoneSize, zonePosition: zonePosition,
+                                                  tooltipOnRight: tooltipOnRight, cards: cards,
+                                                  buddiesEnabled: buddiesEnabled)
+        }
     }
     
     func handleSpecialShop(_ args: SpecialShopChoicesArgs) {
@@ -4328,7 +4763,7 @@ class Game: NSObject, PowerEventHandler {
         
         let boardCards = args.boardCards
         let userHasTier7 = HSReplayAPI.accountData?.is_tier7 ?? false // TODO: trial active
-        let currentPeriod = RemoteConfig.metaPeriods?.sorted(by: { $0.period_start > $1.period_start }).first
+        let currentPeriod = RemoteConfig.battlegroundsLiveMetaPeriod(isDuos: isBattlegroundsDuosMatch())
         let hasTimewarpMechanic = currentPeriod?.mechanics.firstIndex(of: "timewarp") != nil
         
         if args.isActive && boardCards.count > 0 && userHasTier7 && hasTimewarpMechanic {
@@ -4351,7 +4786,6 @@ class Game: NSObject, PowerEventHandler {
     // watcher above. Mirrors HDT's BattlegroundsMinionPinningViewModel.OnShopChange
     // call sites.
     func handleShopBoardState(boardCards: [MirrorBoardCard], mousedOverSlot: Int) {
-        guard #available(macOS 10.15, *) else { return }
         DispatchQueue.main.async {
             self.windowManager.rootOverlay?.viewModel.battlegroundsMinionPinning
                 .onShopChange(boardCards: boardCards, mousedOverSlot: mousedOverSlot)
@@ -4386,7 +4820,7 @@ class Game: NSObject, PowerEventHandler {
                 } else {
                     logger.error("Could not reliably determine Battlegrounds hero power. \(chosen.count) hero(es) chosen.")
                 }
-                self.windowManager.battlegroundsQuestPicking.viewModel.reset()
+                self.windowManager.rootOverlay?.viewModel.battlegroundsQuestPicking.reset()
             } else if isConstructedMatch() || isFriendlyMatch || isArenaMatch {
                 _ = snapshotMulliganChoices(choice: choice)
             }
@@ -4394,15 +4828,19 @@ class Game: NSObject, PowerEventHandler {
             counterManager.handleChoicePicked(choice: choice)
             handleSphereOfSapienceChosen(choice, chosen, source)
             if isBattlegroundsMatch() {
-                windowManager.battlegroundsQuestPicking.viewModel.reset()
-                windowManager.battlegroundsTrinketPicking.viewModel.reset()
+                windowManager.rootOverlay?.viewModel.battlegroundsQuestPicking.reset()
+                windowManager.rootOverlay?.viewModel.battlegroundsTrinketPicking.reset()
+                windowManager.rootOverlay?.viewModel.battlegroundsHeroPowerPicking.reset()
                 if source?[.bacon_is_magic_item_discover] ?? 0 > 0 {
                     let chosenTrinketIds = (self.player.trinkets + chosen).compactMap({ x in x.cardId })
                     battlegroundsMinionsOnTrinkets(chosenTrinketIds)
                 }
                 // the entity of a chosen hero power is only created after the choice completes, concat the chosen one
-                let chosenHeroPowerIds = player.board.filter({ x in x.isHeroPower }).compactMap({ x in x.card.id }) + chosen.filter({ x in x.isHeroPower }).compactMap({ x in x.card.id })
-                battlegroundsMinionsOnHeroPowers(chosenHeroPowerIds)
+                let chosenHeroPowers = player.board.filter({ x in x.isHeroPower }) + chosen.filter({ x in x.isHeroPower })
+                battlegroundsMinionsOnHeroPowers(chosenHeroPowers.compactMap({ x in x.card.id }))
+                DispatchQueue.main.async {
+                    self.windowManager.rootOverlay?.viewModel.battlegroundsHeroGuides.onHeroPowers(chosenHeroPowers)
+                }
                 
                 // quest choice
                 if let chosenEntity = chosen.first {
@@ -4410,13 +4848,11 @@ class Game: NSObject, PowerEventHandler {
                     if questRewardDbfId > 0 {
                         if let questReward = Cards.by(dbfId: questRewardDbfId, collectible: false) {
                             battlegroundsMinionsOnQuests([questReward.id])
-                            if #available(macOS 10.15, *) {
-                                // Mutates an @Published property - this
-                                // handler runs off the log-parsing thread
-                                // (ChoicesHandler), not guaranteed main.
-                                DispatchQueue.main.async {
-                                    self.windowManager.rootOverlay?.viewModel.battlegroundsQuestGuides.selectQuest(card: questReward)
-                                }
+                            // Mutates an @Published property - this
+                            // handler runs off the log-parsing thread
+                            // (ChoicesHandler), not guaranteed main.
+                            DispatchQueue.main.async {
+                                self.windowManager.rootOverlay?.viewModel.battlegroundsQuestGuides.selectQuest(card: questReward)
                             }
                         }
                     }
@@ -4457,7 +4893,7 @@ class Game: NSObject, PowerEventHandler {
         updatePlayerTracker()
     }
     
-    @available(macOS 10.15.0, *) @MainActor
+    @MainActor
     func handleHearthstoneMulliganPhase() async {
         for _ in 0 ..< 10 {
             do {
@@ -4496,7 +4932,11 @@ class Game: NSObject, PowerEventHandler {
                                 mulliganV2Data = await getMulliganV2Data()
                             }
 
-                            await waitForMulliganStart()
+                            // Nothing goes up for a mulligan that is already over -
+                            // see waitForMulliganStart.
+                            guard await waitForMulliganStart() else {
+                                break
+                            }
 
                             let opponentClass = opponent.playerEntities.first { x in x.isHero && x.isInPlay }?.card.playerClass ?? CardClass.invalid
                             let isFirst = playerEntity?[.first_player] == 1
@@ -4520,7 +4960,11 @@ class Game: NSObject, PowerEventHandler {
                                     showToast = false
                                 }
 
-                                await waitForMulliganStart()
+                                // Nothing goes up for a mulligan that is already over -
+                                // see waitForMulliganStart.
+                                guard await waitForMulliganStart() else {
+                                    break
+                                }
 
                                 var cardStats: [Int: SingleCardStats]?
                                 // GroupBy before ToDictionary to deal with (unsupported) dbfId duplicates from the server
@@ -4610,10 +5054,9 @@ class Game: NSObject, PowerEventHandler {
         let starLevel = playerMedalInfo?.starLevel ?? 0
         let starsPerWin = playerMedalInfo?.starsPerWin ?? 0
 
-        _mulliganGuideParams = MulliganGuideParams(deckstring: activeDeck.shortid, game_type: BnetGameType.getBnetGameType(gameType: currentGameType, format: currentFormat).rawValue, format_type: currentFormatType.rawValue, opponent_class: opponentClass.rawValue.uppercased(), player_initiative: playerEntity?[.first_player] == 1 ? "FIRST" : "COIN", player_star_level: starLevel > 0 ? starLevel : nil, player_star_multiplier: starsPerWin > 0 ? starsPerWin : nil, player_region: Region.toBnetRegion(region: currentRegion))
+        _mulliganGuideParams = MulliganGuideParams(deckstring: activeDeck.shortid, game_type: BnetGameType.getBnetGameType(gameType: currentGameType, format: currentFormat).rawValue, format_type: currentFormatType.rawValue, opponent_class: opponentClass.rawValue.uppercased(), player_initiative: playerEntity?[.first_player] == 1 ? "FIRST" : "COIN", player_star_level: starLevel > 0 ? starLevel : nil, player_star_multiplier: starsPerWin > 0 ? starsPerWin : nil, player_region: Region.toBnetRegion(region: currentRegion), offered_cards: mulliganState.offeredCards.compactMap { x in x.card.deckbuildingCard.dbfId })
     }
     
-    @available(macOS 10.15.0, *)
     func getMulliganGuideData() async -> MulliganGuideData? {
         if spectator {
             return nil
@@ -4635,8 +5078,16 @@ class Game: NSObject, PowerEventHandler {
         return await HSReplayAPI.getMulliganGuideData(parameters: parameters)
     }
 
-    func cacheMulliganV2Params(offeredDbfIds: [Int]) {
-        if _mulliganV2Params != nil {
+    /// HDT's `CacheMulliganGuideParams(isV2:dbfIds:)` -> `CacheMulliganV2Params`.
+    ///
+    /// Handing in the offered cards explicitly rebuilds the cached params rather
+    /// than keeping the ones the mulligan started with - HDT's
+    /// `if(_mulliganGuideParams != null && dbfIds == null) return;`. That is what
+    /// lets the request made once the mulligan is done carry the hand it ended
+    /// with; reusing the cached ones asked the server to re-rate the cards that
+    /// were thrown away.
+    func cacheMulliganV2Params(offeredDbfIds: [Int]? = nil) {
+        if _mulliganV2Params != nil && offeredDbfIds == nil {
             return
         }
 
@@ -4644,19 +5095,30 @@ class Game: NSObject, PowerEventHandler {
             return
         }
 
+        let offeredCards = offeredDbfIds ?? mulliganState.offeredCards.compactMap { x in x.card.dbfId }
         let deckCards = activeDeck.cards.flatMap { card in Array(repeating: card.dbfId, count: max(card.count, 1)) }
         let opponentClass = opponent.playerEntities.first { x in x.isHero && x.isInPlay }?.card.playerClass ?? CardClass.invalid
         let starLevel = playerMedalInfo?.starLevel ?? 0
         let starsPerWin = playerMedalInfo?.starsPerWin ?? 0
 
-        _mulliganV2Params = MulliganV2Params(deckstring: activeDeck.shortid, player_class: activeDeck.playerClass.rawValue.uppercased(), deck_cards: deckCards, opponent_class: opponentClass.rawValue.uppercased(), player_initiative: playerEntity?[.first_player] == 1 ? "FIRST" : "COIN", player_region: Region.toBnetRegion(region: currentRegion), player_star_level: starLevel > 0 ? starLevel : nil, player_star_multiplier: starsPerWin > 0 ? starsPerWin : nil, game_type: BnetGameType.getBnetGameType(gameType: currentGameType, format: currentFormat).rawValue, format_type: currentFormatType.rawValue, offered_cards: offeredDbfIds, mulligan_state: Mulligan.input.rawValue)
+        // A brawl deck is sent as a Ranked Standard one, deckstring included -
+        // HDT's asRankedStandard.
+        let asRankedStandard = isMulliganGV2BrawlOverride
+        var deckstring = activeDeck.shortid
+        if asRankedStandard, let deck = DeckSerializer.deserialize(input: deckstring) {
+            deck.format = .ft_standard
+            deckstring = DeckSerializer.serialize(deck: deck) ?? deckstring
+        }
+        let gameType = asRankedStandard ? BnetGameType.bgt_ranked_standard : BnetGameType.getBnetGameType(gameType: currentGameType, format: currentFormat)
+        let formatType = asRankedStandard ? FormatType.ft_standard : currentFormatType
+
+        _mulliganV2Params = MulliganV2Params(deckstring: deckstring, player_class: activeDeck.playerClass.rawValue.uppercased(), deck_cards: deckCards, opponent_class: opponentClass.rawValue.uppercased(), player_initiative: playerEntity?[.first_player] == 1 ? "FIRST" : "COIN", player_region: Region.toBnetRegion(region: currentRegion), player_star_level: starLevel > 0 ? starLevel : nil, player_star_multiplier: starsPerWin > 0 ? starsPerWin : nil, game_type: gameType.rawValue, format_type: formatType.rawValue, offered_cards: offeredCards, mulligan_state: Mulligan.input.rawValue)
     }
 
     func getMulliganV2Params() -> MulliganV2Params? {
         return _mulliganV2Params
     }
 
-    @available(macOS 10.15.0, *)
     func getMulliganV2Data(isMulliganDone: Bool = false) async -> MulliganV2Data? {
         if spectator {
             return nil
@@ -4683,9 +5145,15 @@ class Game: NSObject, PowerEventHandler {
         // check already confirmed has coverage worth spending a trial on.
         var token: String?
         if !userOwnsPremium {
-            guard let gameType = BnetGameType(rawValue: parameters.game_type),
-                  windowManager.constructedMulliganGuidePreLobby.viewModel.isDeckAvailableForMulliganGuide(gameType: gameType, deckstring: parameters.deckstring) else {
-                return nil
+            // The pre-lobby only runs in the constructed lobby, so there is no
+            // deck status cached for a brawl deck - let the request through and
+            // let the response decide.
+            if !isMulliganGV2BrawlOverride {
+                guard let gameType = BnetGameType(rawValue: parameters.game_type),
+                      let preLobbyViewModel = mulliganGuidePreLobbyViewModel,
+                      preLobbyViewModel.isDeckAvailableForMulliganGuide(gameType: gameType, deckstring: parameters.deckstring) else {
+                    return nil
+                }
             }
             guard let acc = MirrorHelper.getAccountId() else {
                 return nil
@@ -4706,31 +5174,29 @@ class Game: NSObject, PowerEventHandler {
         return _mulliganGuideParams
     }
     
+    // The pre-lobby's own view model, which lives on the RootOverlay canvas
+    // with the badges it drives.
+    private var mulliganGuidePreLobbyViewModel: ConstructedMulliganGuidePreLobbyViewModel? {
+        windowManager.rootOverlay?.viewModel.mulliganGuidePreLobby.viewModel
+    }
+
     @MainActor
     private func showMulliganGuidePreLobby() {
-        windowManager.constructedMulliganGuidePreLobby.isVisible = true
-        let frame = SizeHelper.constructedMulliganGuidePreLobbyFrame()
-        windowManager.show(controller: windowManager.constructedMulliganGuidePreLobby, show: true, frame: frame)
-        DispatchQueue.main.async {
-            self.windowManager.constructedMulliganGuidePreLobby.updateScaling()
-        }
+        windowManager.rootOverlay?.viewModel.mulliganGuidePreLobby.isRequested = true
     }
     
     @MainActor
     private func hideMulliganGuidePreLobby() {
-        windowManager.constructedMulliganGuidePreLobby.isVisible = false
-        windowManager.show(controller: windowManager.constructedMulliganGuidePreLobby, show: false)
+        windowManager.rootOverlay?.viewModel.mulliganGuidePreLobby.isRequested = false
     }
     
     @MainActor
     private func showMulliganPreLobbyWidget() {
-        guard #available(macOS 10.15, *) else { return }
         windowManager.rootOverlay?.viewModel.constructedMulliganPreLobbyWidget.isShown = true
     }
 
     @MainActor
     private func hideMulliganPreLobbyWidget() {
-        guard #available(macOS 10.15, *) else { return }
         windowManager.rootOverlay?.viewModel.constructedMulliganPreLobbyWidget.isShown = false
     }
 
@@ -4741,7 +5207,6 @@ class Game: NSObject, PowerEventHandler {
     // a persisted flag set by Game.getMulliganV2Data's trial activation) and
     // they still have zero remaining and aren't premium by the time they're
     // back in the lobby.
-    @available(macOS 10.15, *)
     @MainActor
     private func updateMulliganGuideTrialsExhausted() {
         guard !Settings.seenMulliganGuideTrialsExhausted else {
@@ -4767,7 +5232,6 @@ class Game: NSObject, PowerEventHandler {
         alert.isShown = true
     }
 
-    @available(macOS 10.15, *)
     @MainActor
     private func hideMulliganGuideTrialsExhausted() {
         windowManager.rootOverlay?.viewModel.mulliganGuideTrialsExhausted.isShown = false
@@ -4786,21 +5250,19 @@ class Game: NSObject, PowerEventHandler {
         // many synchronous sites) can't cheaply do; a slightly stale
         // remainingTrials on the very first call back to the lobby is an
         // acceptable tradeoff over a larger async refactor.
-        if #available(macOS 10.15, *), let acc = MirrorHelper.getAccountId() {
+        if let acc = MirrorHelper.getAccountId() {
             Task.detached {
                 await MulliganGuideTrial.update(hi: acc.hi.int64Value, lo: acc.lo.int64Value)
             }
         }
 
         var mulliganGuideTrialsExhaustedVisible = false
-        if #available(macOS 10.15, *) {
-            if inConstructedLobby {
-                updateMulliganGuideTrialsExhausted()
-            } else {
-                hideMulliganGuideTrialsExhausted()
-            }
-            mulliganGuideTrialsExhaustedVisible = windowManager.rootOverlay?.viewModel.mulliganGuideTrialsExhausted.isShown ?? false
+        if inConstructedLobby {
+            updateMulliganGuideTrialsExhausted()
+        } else {
+            hideMulliganGuideTrialsExhausted()
         }
+        mulliganGuideTrialsExhaustedVisible = windowManager.rootOverlay?.viewModel.mulliganGuideTrialsExhausted.isShown ?? false
 
         // Matches HDT's OverlayWindow.Update.cs UpdateMulliganGuidePreLobbyVisibility():
         // both the badge grid and the widget are gated by the single
@@ -4814,10 +5276,8 @@ class Game: NSObject, PowerEventHandler {
         // left as-is rather than changed as a side effect here).
         if show && isPremium {
             showMulliganGuidePreLobby()
-            if #available(macOS 10.15.0, *) {
-                Task.detached { [self] in
-                    await windowManager.constructedMulliganGuidePreLobby.viewModel.ensureLoaded()
-                }
+            Task.detached { [self] in
+                await mulliganGuidePreLobbyViewModel?.ensureLoaded()
             }
         } else {
             hideMulliganGuidePreLobby()
@@ -4834,73 +5294,79 @@ class Game: NSObject, PowerEventHandler {
     }
 
     func setDeckPickerState(_ vft: VisualsFormatType, _ decksList: [CollectionDeckBoxVisual?], _ isModalOpen: Bool) {
-        let vm = windowManager.constructedMulliganGuidePreLobby.viewModel
-        if vm.decksOnPage == nil || decksList != vm.decksOnPage {
-            vm.decksOnPage = decksList
+        if let vm = mulliganGuidePreLobbyViewModel {
+            if vm.decksOnPage == nil || decksList != vm.decksOnPage {
+                vm.decksOnPage = decksList
+            }
+            vm.visualsFormatType = vft
+            vm.isModalOpen = isModalOpen
         }
-        vm.visualsFormatType = vft
-        vm.isModalOpen = isModalOpen
 
-        if #available(macOS 10.15, *), let widgetVm = windowManager.rootOverlay?.viewModel.constructedMulliganPreLobbyWidget {
-            widgetVm.isModalOpen = isModalOpen
-            widgetVm.visualsFormatType = vft
+        if let widgetVm = windowManager.rootOverlay?.viewModel.constructedMulliganPreLobbyWidget {
+            DispatchQueue.main.async {
+                widgetVm.isModalOpen = isModalOpen
+                widgetVm.visualsFormatType = vft
+            }
         }
     }
 
     func setConstructedQueue(_ inQueue: Bool) {
-        windowManager.constructedMulliganGuidePreLobby.viewModel.isInQueue = inQueue
-        if #available(macOS 10.15, *), let widgetVm = windowManager.rootOverlay?.viewModel.constructedMulliganPreLobbyWidget {
-            widgetVm.isInQueue = inQueue
-        }
-    }
-    
-    private let _mulliganToast = MulliganToastView(frame: NSRect.zero)
-    func showMulliganToast(_ shortId: String, _ dbfIds: [Int], _ parameters: [String: String]?, _ showingMulliganStats: Bool = false) {
-        DispatchQueue.main.async {
-            self._mulliganToast.update(shortId, dbfIds, parameters, showingMulliganStats: showingMulliganStats)
-            if self._mulliganToast.shouldShow() {
-                AppDelegate.instance().coreManager.toaster.displayToast(view: self._mulliganToast, timeoutMillis: 0)
+        mulliganGuidePreLobbyViewModel?.isInQueue = inQueue
+        if let widgetVm = windowManager.rootOverlay?.viewModel.constructedMulliganPreLobbyWidget {
+            DispatchQueue.main.async {
+                widgetVm.isInQueue = inQueue
             }
         }
     }
     
-    func showBattlegroundsHeroPanel(_ heroIds: [Int], _ duos: Bool, _ parameters: [String: String]?) {
-        DispatchQueue.main.async {
-            let toast = BgHeroesToastView(frame: NSRect.zero)
-            toast.heroIds = heroIds
-            toast.duos = duos
-            toast.anomalyDbfId = BattlegroundsUtils.getBattlegroundsAnomalyDbfId(game: self.gameEntity)
-            toast.parameters = parameters
-            
-            AppDelegate.instance().coreManager.toaster.displayToast(view: toast, timeoutMillis: 0)
-        }
+    func showMulliganToast(_ shortId: String, _ dbfIds: [Int], _ parameters: [String: String]?, _ showingMulliganStats: Bool = false) {
+        windowManager.rootOverlay?.viewModel.mulliganToast
+            .show(shortId: shortId, dbfIds: dbfIds, parameters: parameters, showingMulliganStats: showingMulliganStats)
     }
     
-    func hideBattlegroundsHeroPanel() {
-        DispatchQueue.main.async {
-            AppDelegate.instance().coreManager.toaster.hide()
-        }
+    func showBattlegroundsHeroPanel(_ heroIds: [Int], _ duos: Bool, _ parameters: [String: String]?) {
+        let anomalyDbfId = BattlegroundsUtils.getBattlegroundsAnomalyDbfId(game: gameEntity)
+        windowManager.rootOverlay?.viewModel.battlegroundsNotifications
+            .showHeroPick(heroIds: heroIds, duos: duos, anomalyDbfId: anomalyDbfId, parameters: parameters)
+    }
+    
+    func updateBattlegroundsHeroPanel(_ heroIds: [Int], _ parameters: [String: String]?) {
+        windowManager.rootOverlay?.viewModel.battlegroundsNotifications
+            .updateHeroPick(heroIds: heroIds, parameters: parameters)
     }
 
+    func hideBattlegroundsHeroPanel() {
+        windowManager.rootOverlay?.viewModel.battlegroundsNotifications.hideHeroPick()
+    }
+
+    // OverlayWindow._tavernMarkersPanelExpandedBeforeTimewarp.
+    private var tavernMarkersPanelExpandedBeforeTimewarp: Bool?
+
     func showBattlegroundsTimewarpPanel(_ boardCards: [MirrorBoardCard]) {
-        DispatchQueue.main.async {
-            let toast = BattlegroundsTimewarpPanel(frame: NSRect.zero)
-            toast.boardCards = boardCards
-            
-            AppDelegate.instance().coreManager.toaster.displayToast(view: toast, timeoutMillis: 0)
+        guard let viewModel = windowManager.rootOverlay?.viewModel else {
+            return
         }
+        // HDT collapses the Tavern Pinning panel while the Timewarp shop is
+        // up and puts it back the way it found it afterwards - the panel
+        // shares that corner with the compare-cards shop.
+        if !viewModel.battlegroundsNotifications.timewarpIsShown {
+            tavernMarkersPanelExpandedBeforeTimewarp = viewModel.battlegroundsMinionPinning.isExpanded
+            viewModel.battlegroundsMinionPinning.isExpanded = false
+        }
+        viewModel.battlegroundsNotifications.showTimewarp(boardCards: boardCards)
     }
 
     func hideBattlegroundsTimewarpPanel() {
-        DispatchQueue.main.async {
-            AppDelegate.instance().coreManager.toaster.hide()
+        windowManager.rootOverlay?.viewModel.battlegroundsNotifications.hideTimewarp()
+
+        if let expanded = tavernMarkersPanelExpandedBeforeTimewarp {
+            windowManager.rootOverlay?.viewModel.battlegroundsMinionPinning.isExpanded = expanded
+            tavernMarkersPanelExpandedBeforeTimewarp = nil
         }
     }
 
     func hideMulliganToast() {
-        DispatchQueue.main.async {
-            AppDelegate.instance().coreManager.toaster.hide()
-        }
+        windowManager.rootOverlay?.viewModel.mulliganToast.hide()
     }
     
     private(set) var duosWasPlayerHeroModified: Bool = false
@@ -4945,7 +5411,12 @@ class Game: NSObject, PowerEventHandler {
             } else if inHand {
                 entities = handPosition != nil ? player.hand.filter { e in e.zonePosition == handPosition } : player.hand.filter { e in e.cardId == cardId }
             } else {
-                entities = player.deck.filter { e in e.cardId == cardId }
+                // Created tokens (Ectoplasm, Fizzle's Snapshot) are listed straight from hand and
+                // are never hidden, so they need matching too - the card list row for one *is* that
+                // entity, and its stored cards are the whole point of hovering it.
+                entities = (player.deck.filter { e in e.cardId == cardId }
+                            + player.hand.filter { e in e.cardId == cardId && (e.info.hidden || e.info.created) })
+                    .sorted { $0.id < $1.id }
             }
 
             for entity in entities {
@@ -4962,7 +5433,6 @@ class Game: NSObject, PowerEventHandler {
     
     @MainActor
     private func updateTooltips() {
-        guard #available(macOS 10.15, *) else { return }
         delayedTooltip?.cancel()
         if hoveredCard != nil {
             delayedTooltip = DelayedTooltip(handler: tooltipDisplay, 0.400, nil)
@@ -4975,24 +5445,27 @@ class Game: NSObject, PowerEventHandler {
 
     @MainActor
     private func tooltipDisplay(_ userInfo: Any?) {
-        guard #available(macOS 10.15, *) else { return }
         if let hoveredCard {
             // player hand
             if hoveredCard.isHand && isTraditionalHearthstoneMatch {
-                let relatedCards = getRelatedCards(player: player, cardId: hoveredCard.cardId, inHand: true, handPosition: hoveredCard.zonePosition)
+                let hoveredEntity = player.hand.first { $0.zonePosition == hoveredCard.zonePosition }
+                // Assembled cards take their related cards from their effect half.
+                let effectCardId = RelatedCardsManager.getEffectCardId(hoveredEntity, hoveredCard.cardId)
+                let relatedCards = getRelatedCards(player: player, cardId: effectCardId, inHand: true, handPosition: hoveredCard.zonePosition)
                 // HDT's SetRelatedCardsTrigger(BigCardState): OutfinderInHand gates the hand hover.
                 if relatedCards.count > 0 && Settings.showPlayerRelatedCards &&
-                    !relatedCardsManager.isOutfinderSuppressed(cardId: hoveredCard.cardId, surfaceEnabled: Settings.outfinderInHand) {
+                    !relatedCardsManager.isOutfinderSuppressed(cardId: effectCardId, surfaceEnabled: Settings.outfinderInHand) {
                     let nonNullableRelatedCards = relatedCards.compactMap { x in x }
                     
                     let tooltipGridCards = windowManager.tooltipGridCards
                     tooltipGridCards.setTitle(String.localizedString("Related_Cards", comment: ""))
                     tooltipGridCards.setCardIdsFromCards(nonNullableRelatedCards, 470)
-                    let hoveredEntity = player.hand.first { $0.zonePosition == hoveredCard.zonePosition }
-                    let (statistics, summary, hasLargePool) = relatedCardsManager.getPoolStatistics(cardId: hoveredCard.cardId, relatedCards: relatedCards, player: player, hoveredEntity: hoveredEntity)
+                    let (statistics, summary, hasLargePool) = relatedCardsManager.getPoolStatistics(cardId: effectCardId, relatedCards: relatedCards, player: player, hoveredEntity: hoveredEntity)
                     tooltipGridCards.setPoolStatistics(statistics, relatedCardsSummary: summary, hasLargePool: hasLargePool)
 
                     let frame = SizeHelper.hearthstoneWindow.frame
+                    // SetRelatedCardsTrigger(BigCardState) opens with vm.Scale = Height / 1080.
+                    tooltipGridCards.setScale(frame.height / 1080)
                     let y = frame.maxY - 480
                     // find the left of the card
                     let cardTotal = hoveredCard.zoneSize > 10 ? hoveredCard.zoneSize : 10
@@ -5007,11 +5480,14 @@ class Game: NSObject, PowerEventHandler {
                     let cardHeight = 0.5
                     let cardHeightInPixels = cardHeight * frame.height
                     let cardWidth = cardHeightInPixels * 34 / (cardHeight * 100)
-                    let x = correctedOffsetX + cardWidth / 2 - Double(tooltipGridCards.gridWidth) / 2.0
+                    // getScaledXPos returns an offset inside the Hearthstone window, so it has to be
+                    // carried back into screen space - without frame.minX the tooltip lands at the
+                    // same offset on whichever display has x == 0 instead of the one the game is on.
+                    let x = frame.minX + correctedOffsetX + cardWidth / 2 - Double(tooltipGridCards.gridWidth) / 2.0
                     let tooltipFrame = NSRect(x: Int(x), y: Int(y), width: tooltipGridCards.gridWidth, height: tooltipGridCards.gridHeight)
                     tooltipGridCards.show(frame: tooltipFrame)
                     RelatedCardsRightClickMonitor.shared.setHoveredLargePool(
-                        card: hasLargePool ? Cards.by(cardId: hoveredCard.cardId) : nil,
+                        card: hasLargePool ? Cards.by(cardId: effectCardId) : nil,
                         pool: hasLargePool ? nonNullableRelatedCards : [],
                         anchorFrame: tooltipFrame)
                 } else {
@@ -5038,6 +5514,8 @@ class Game: NSObject, PowerEventHandler {
                     tooltipGridCards.setPoolStatistics(statistics, relatedCardsSummary: summary, hasLargePool: hasLargePool)
 
                     let frame = SizeHelper.hearthstoneWindow.frame
+                    // SetRelatedCardsTrigger(BigCardState) opens with vm.Scale = Height / 1080.
+                    tooltipGridCards.setScale(frame.height / 1080)
                     let y = frame.maxY - 480
 
                     // find the left of the card
@@ -5055,7 +5533,10 @@ class Game: NSObject, PowerEventHandler {
                     let cardHeightInPixels = cardHeight * frame.height
                     let cardWidth = cardHeightInPixels * 31 / (cardHeight * 100)
 
-                    let x = correctedOffsetX + cardWidth / 2 - Double(tooltipGridCards.gridWidth) / 2.0
+                    // getScaledXPos returns an offset inside the Hearthstone window, so it has to be
+                    // carried back into screen space - without frame.minX the tooltip lands at the
+                    // same offset on whichever display has x == 0 instead of the one the game is on.
+                    let x = frame.minX + correctedOffsetX + cardWidth / 2 - Double(tooltipGridCards.gridWidth) / 2.0
                     let tooltipFrame = NSRect(x: Int(x), y: Int(y), width: tooltipGridCards.gridWidth, height: tooltipGridCards.gridHeight)
                     tooltipGridCards.show(frame: tooltipFrame)
                     RelatedCardsRightClickMonitor.shared.setHoveredLargePool(
@@ -5082,6 +5563,8 @@ class Game: NSObject, PowerEventHandler {
                     tooltipGridCards.setPoolStatistics(statistics, relatedCardsSummary: summary, hasLargePool: hasLargePool)
 
                     let frame = SizeHelper.hearthstoneWindow.frame
+                    // SetRelatedCardsTrigger(BigCardState) opens with vm.Scale = Height / 1080.
+                    tooltipGridCards.setScale(frame.height / 1080)
                     let y = frame.maxY - 480
                     
                     // find the left of the card
@@ -5099,7 +5582,10 @@ class Game: NSObject, PowerEventHandler {
                     let cardHeightInPixels = cardHeight * frame.height
                     let cardWidth = cardHeightInPixels * 31 / (cardHeight * 100)
                     
-                    let x = correctedOffsetX + cardWidth / 2 - Double(tooltipGridCards.gridWidth) / 2.0
+                    // getScaledXPos returns an offset inside the Hearthstone window, so it has to be
+                    // carried back into screen space - without frame.minX the tooltip lands at the
+                    // same offset on whichever display has x == 0 instead of the one the game is on.
+                    let x = frame.minX + correctedOffsetX + cardWidth / 2 - Double(tooltipGridCards.gridWidth) / 2.0
                     let tooltipFrame = NSRect(x: Int(x), y: Int(y), width: tooltipGridCards.gridWidth, height: tooltipGridCards.gridHeight)
                     tooltipGridCards.show(frame: tooltipFrame)
                     RelatedCardsRightClickMonitor.shared.setHoveredLargePool(
@@ -5119,12 +5605,24 @@ class Game: NSObject, PowerEventHandler {
     }
     
     func onBigCardChange(_ state: BigCardArgs) {
-        hoveredCard = state
         DispatchQueue.main.async {
+            // Assigned here, not on the BigCardWatcher queue: tooltipDisplay reads it on
+            // main, and a torn read of the String inside crashes in characterAtIndex.
+            self.hoveredCard = state
+            // HDT's Watchers.OnBigCardChange calls SetCardOpacityMask first:
+            // the game is drawing the hovered card blown up, with its tooltips
+            // and enchantment list, and the overlay has to get out of the way.
+            self.windowManager.rootOverlay?.viewModel.setCardOpacityMask(state)
             if self.isTraditionalHearthstoneMatch {
                 let isFriendlyCard = state.side == PlayerSide.friendly.rawValue
+                // Assembled cards highlight the synergies of their effect half.
+                let handEntity = isFriendlyCard && state.isHand
+                    ? self.player.hand.first { $0.zonePosition == state.zonePosition }
+                    : nil
+                let highlightCardId = isFriendlyCard ? RelatedCardsManager.getEffectCardId(handEntity, state.cardId) : nil
 
-                self.windowManager.playerTracker.highlightPlayerDeckCards(highlightSourceCardId: isFriendlyCard ? state.cardId : nil)
+                self.windowManager.rootOverlay?.viewModel.playerTrackerHover
+                    .highlightPlayerDeckCards(highlightSourceCardId: highlightCardId)
             }
             self.updateTooltips()
             // Mirrors HDT's SetAnomalyGuidesTrigger(string cardId), called
@@ -5132,112 +5630,272 @@ class Game: NSObject, PowerEventHandler {
             // SetRelatedCardsTrigger - shows the anomaly guide tooltip
             // whenever the currently-hovered card (per the mirror) is the
             // battleground anomaly badge.
-            if #available(macOS 10.15, *) {
-                self.windowManager.rootOverlay?.viewModel.battlegroundsAnomalyGuides.updateHoveredCard(cardId: state.cardId)
-            }
+            self.windowManager.rootOverlay?.viewModel.battlegroundsAnomalyGuides.updateHoveredCard(cardId: state.cardId)
         }
     }
     
-    func setRelatedCardsTrigger(_ state: DiscoverStateArgs) {
-        // Note: To debug behavior here and/or implement new triggers set a translucent
-        // Background (e.g. #40FF0000) on the RelatedCardsTrigger Grid in Overlay.xaml.
-        guard #available(macOS 10.15, *) else { return }
+    // The entity behind the hovered Discover option, if the watcher read one.
+    func discoverOfferedEntity(_ state: DiscoverStateArgs) -> Entity? {
+        guard let entityId = state.entityId, entityId > 0 else {
+            return nil
+        }
+        return entities[entityId]
+    }
 
-        // This runs on the DiscoverStateWatcher queue. windowManager.tooltipGridCards
+    // HDT's Watchers.GetAssembleEffectCardId: the card whose related cards the hovered Assemble
+    // half brings, or the half picked for the preview, else the target's own.
+    func assembleEffectCardId(_ state: AssembleStateArgs) -> String? {
+        let target = entities[state.targetEntityId]
+
+        var choice: Entity?
+        if state.hoveredHalf > 0 {
+            let choices = state.choiceEntityIds.compactMap { entities[$0] }
+            choice = RelatedCardsManager.getAssembleChoice(choices, state.hoveredChoiceIndex, state.hoveredHalf)
+        } else if state.selectedChoiceEntityId > 0 {
+            choice = entities[state.selectedChoiceEntityId]
+        }
+
+        if let choice {
+            return RelatedCardsManager.getAssembleChoiceEffectCardId(choice, target)
+        }
+        guard let target else {
+            return nil
+        }
+        return RelatedCardsManager.getEffectCardId(target, target.cardId)
+    }
+
+    /// The related cards of `effectCardId` for a card offered in a choice (Discover, Assemble).
+    /// Nil when there is nothing to show.
+    private func choiceRelatedCards(effectCardId: String) -> [Card?]? {
+        // HDT's SetRelatedCardsTrigger(DiscoverState) gates this one on OutfinderInDeck.
+        guard !relatedCardsManager.isOutfinderSuppressed(cardId: effectCardId, surfaceEnabled: Settings.outfinderInDeck) else {
+            return nil
+        }
+        let relatedCards = getRelatedCards(player: player, cardId: effectCardId)
+        return relatedCards.count > 0 ? relatedCards : nil
+    }
+
+    // HDT's SetRelatedCardsTrigger(DiscoverState) and SetRelatedCardsTrigger(AssembleState)
+    // hang the tooltip off the same RelatedCardsTrigger grid, so both share its reset and placement.
+    private func resetRelatedCardsTrigger() {
+        // HDT opens with vm.Reset() + SetHoveredLargePool(null, null), so every bail-out takes
+        // the previous option's tooltip down with it.
+        DispatchQueue.main.async {
+            let vm = self.windowManager.tooltipGridCards
+            if vm.cards.count > 0 {
+                vm.hide()
+            }
+            RelatedCardsRightClickMonitor.shared.clearHoveredLargePool()
+        }
+    }
+
+    /// Shows `relatedCards` beside the RelatedCardsTrigger rectangle (window-relative points).
+    private func showRelatedCardsTooltip(_ relatedCards: [Card?], effectCardId: String, frame: NSRect,
+                                         left: CGFloat, top: CGFloat, width: CGFloat, height: CGFloat,
+                                         placement: CardTooltipPlacement) {
+        var tooltipPlacement = placement
+
+        // This runs on the watcher queue. windowManager.tooltipGridCards
         // resolves to RelatedCardsTooltipPanel.shared, whose lazy init instantiates an
         // NSPanel, so every access to the panel - reads included - has to be on the main
         // thread.
-        if state.cardId == "" {
-            DispatchQueue.main.async {
-                let vm = self.windowManager.tooltipGridCards
-                if vm.cards.count > 0 {
-                    vm.hide()
+        DispatchQueue.main.async {
+            let vm = self.windowManager.tooltipGridCards
+            vm.setTitle(String.localizedString("Related_Cards", comment: ""))
+            // MaxCardGridHeight="470" on the GridCardImages inside this tooltip, same as every
+            // other path that shows it.
+            vm.setCardIdsFromCards(relatedCards.compactMap({ $0 }), 470)
+            let (statistics, summary, hasLargePool) = self.relatedCardsManager.getPoolStatistics(cardId: effectCardId, relatedCards: relatedCards, player: self.player)
+            vm.setPoolStatistics(statistics, relatedCardsSummary: summary, hasLargePool: hasLargePool)
+            // SetRelatedCardsTrigger(DiscoverState) opens with vm.Scale = Height / 1080.
+            vm.setScale(frame.height / 1080)
+
+            // Read after the pool is set: gridWidth/gridHeight are derived from the cards the
+            // panel is currently holding, so reading them first measures the previous pool.
+            let tooltipWidth = CGFloat(vm.gridWidth)
+            let tooltipHeight = CGFloat(vm.gridHeight)
+
+            // Correct placement if tooltip would go outside of window, and it fit on the other side.
+            // Each of SetTooltip's four branches swaps for the opposite side on the same axis,
+            // which is what CardTooltipPlacement.flipped does.
+            switch tooltipPlacement {
+            case .top:
+                if top - tooltipHeight < 0.0 && top + height + tooltipHeight <= frame.height {
+                    tooltipPlacement = tooltipPlacement.flipped
                 }
-                RelatedCardsRightClickMonitor.shared.clearHoveredLargePool()
+            case .bottom:
+                if top + height + tooltipHeight > frame.height && top - tooltipHeight >= 0.0 {
+                    tooltipPlacement = tooltipPlacement.flipped
+                }
+            case .left:
+                if left - tooltipWidth < 0.0 && left + width + tooltipWidth <= frame.width {
+                    tooltipPlacement = tooltipPlacement.flipped
+                }
+            case .right:
+                if left + width + tooltipWidth > frame.width && left - tooltipWidth >= 0.0 {
+                    tooltipPlacement = tooltipPlacement.flipped
+                }
             }
-            return
+
+            // Place the tooltip against the trigger rectangle. HDT does not use WPF's own
+            // ToolTipService placement - OverlayWindow.Tooltips.cs's SetTooltip reads
+            // ToolTipService.Placement as a direction and then positions the tooltip itself,
+            // centering it on the trigger's other axis. Until now the frame was built from the
+            // trigger's own left/top, which drew the grid on top of the Discover option instead of
+            // beside it and made tooltipPlacement have no effect at all.
+            var tooltipLeft: CGFloat
+            var tooltipTop: CGFloat
+            switch tooltipPlacement {
+            case .left:
+                tooltipLeft = left - tooltipWidth
+                tooltipTop = top + height / 2 - tooltipHeight / 2
+            case .right:
+                tooltipLeft = left + width
+                tooltipTop = top + height / 2 - tooltipHeight / 2
+            case .top:
+                tooltipLeft = left + width / 2 - tooltipWidth / 2
+                tooltipTop = top - tooltipHeight
+            case .bottom:
+                tooltipLeft = left + width / 2 - tooltipWidth / 2
+                tooltipTop = top + height
+            }
+            // SetTooltip's closing clamp: the tooltip is kept inside the overlay, which covers the
+            // Hearthstone window.
+            tooltipLeft = max(0, min(tooltipLeft, frame.width - tooltipWidth))
+            tooltipTop = max(0, min(tooltipTop, frame.height - tooltipHeight))
+
+            // left/top are window-relative (every measurement above is a fraction of the
+            // Hearthstone window), so both have to be offset by the window's own screen origin.
+            let tooltipFrame = NSRect(x: frame.minX + tooltipLeft, y: frame.maxY - tooltipTop - tooltipHeight,
+                                      width: tooltipWidth, height: tooltipHeight)
+            vm.show(frame: tooltipFrame)
+            RelatedCardsRightClickMonitor.shared.setHoveredLargePool(
+                card: hasLargePool ? Cards.by(cardId: effectCardId) : nil,
+                pool: hasLargePool ? relatedCards.compactMap({ $0 }) : [],
+                anchorFrame: tooltipFrame)
         }
+    }
+
+    func setRelatedCardsTrigger(_ state: DiscoverStateArgs) {
+        // Note: To debug behavior here and/or implement new triggers set a translucent
+        // Background (e.g. #40FF0000) on the RelatedCardsTrigger Grid in Overlay.xaml.
 
         // Not ideal. Maybe we re-position the tooltip on size change and canvas.top/left change?
 
-        // HDT's SetRelatedCardsTrigger(DiscoverState) gates this one on OutfinderInDeck.
-        if Settings.showPlayerRelatedCards &&
-            !relatedCardsManager.isOutfinderSuppressed(cardId: state.cardId, surfaceEnabled: Settings.outfinderInDeck) {
-            let relatedCards = getRelatedCards(player: player, cardId: state.cardId)
-            guard relatedCards.count > 0 else {
-                return
-            }
-            
-            let frame = SizeHelper.hearthstoneWindow.frame
-            
-            let top = frame.height * 0.2
-            let height = frame.height * 0.53
-            let width = frame.height * 0.3
-            var left = 0.0
-            var tooltipPlacement = PlacementMode.right
-            
-            switch state.zoneSize {
-            case 4:
-                left = (0.116 + Double(state.zonePosition) * 0.2) * frame.width
-                tooltipPlacement = state.zonePosition < 2 ? PlacementMode.right : PlacementMode.left
-            case 3:
-                let centerPosition = 1
-                let offsetXScale = 0.2
-                
-                let relativePosition = state.zonePosition - centerPosition
-                let offsetX = 0.5 - 0.088 + Double(relativePosition) * offsetXScale
-                left = offsetX * frame.width
-                tooltipPlacement = PlacementMode.right
-            case 2:
-                left = state.zonePosition == 0 ? 0.318 * frame.width : 0.518 * frame.width
-                tooltipPlacement = state.zonePosition == 0 ? PlacementMode.left : PlacementMode.right
-            case 1:
-                left = (0.5 - 0.088) * frame.width
-                tooltipPlacement = PlacementMode.left
-            default:
-                break
-            }
-            
-            DispatchQueue.main.async {
-                let vm = self.windowManager.tooltipGridCards
-                vm.setTitle(String.localizedString("Related_Cards", comment: ""))
-
-                let tooltipWidth = CGFloat(vm.gridWidth)
-                let tooltipHeight = CGFloat(vm.gridHeight)
-
-                // Correct placement if tooltip would go outside of window, and it fit on the other side
-                switch tooltipPlacement {
-                case PlacementMode.top:
-                    if top - tooltipHeight < 0.0 && top + height + tooltipHeight <= frame.height {
-                        tooltipPlacement = PlacementMode.bottom
-                    }
-                case PlacementMode.bottom:
-                    if top + height + tooltipHeight > frame.height && top - tooltipHeight >= 0.0 {
-                        tooltipPlacement = PlacementMode.top
-                    }
-                case PlacementMode.left:
-                    if left - tooltipWidth < 0.0 && left + width + tooltipWidth <= frame.width {
-                        tooltipPlacement = PlacementMode.right
-                    }
-                case PlacementMode.right:
-                    if left + width + tooltipWidth > frame.width && left - tooltipWidth >= 0.0 {
-                        tooltipPlacement = PlacementMode.left
-                    }
-                }
-
-                vm.setCardIdsFromCards(relatedCards.compactMap({ $0 }))
-                let (statistics, summary, hasLargePool) = self.relatedCardsManager.getPoolStatistics(cardId: state.cardId, relatedCards: relatedCards, player: self.player)
-                vm.setPoolStatistics(statistics, relatedCardsSummary: summary, hasLargePool: hasLargePool)
-                let tooltipFrame = NSRect(x: left, y: frame.height - top - CGFloat(vm.gridHeight), width: CGFloat(vm.gridWidth), height: CGFloat(vm.gridHeight))
-                vm.show(frame: tooltipFrame)
-                RelatedCardsRightClickMonitor.shared.setHoveredLargePool(
-                    card: hasLargePool ? Cards.by(cardId: state.cardId) : nil,
-                    pool: hasLargePool ? relatedCards.compactMap({ $0 }) : [],
-                    anchorFrame: tooltipFrame)
-            }
+        if state.cardId == "" {
+            resetRelatedCardsTrigger()
+            return
         }
+
+        // Assembled cards take their related cards from their effect half.
+        let effectCardId = RelatedCardsManager.getEffectCardId(discoverOfferedEntity(state), state.cardId)
+
+        guard Settings.showPlayerRelatedCards else {
+            resetRelatedCardsTrigger()
+            return
+        }
+        guard let relatedCards = choiceRelatedCards(effectCardId: effectCardId) else {
+            resetRelatedCardsTrigger()
+            return
+        }
+
+        let frame = SizeHelper.hearthstoneWindow.frame
+
+        // The trigger rectangle: HDT's RelatedCardsTrigger Grid, laid out over the hovered
+        // Discover option, is what the tooltip is placed against - it is not the tooltip's own
+        // frame. top is measured from the top of the Hearthstone window, as Canvas.Top is.
+        let top = frame.height * 0.2
+        let height = frame.height * 0.53
+        let width = frame.height * 0.3
+        var left: CGFloat = 0
+        // vm.Reset() leaves TooltipPlacement at PlacementMode.Top - HDT's own name for this enum -
+        // which is what an unrecognized zone size falls back to.
+        var tooltipPlacement = CardTooltipPlacement.top
+
+        switch state.zoneSize {
+        case 4:
+            left = (0.116 + CGFloat(state.zonePosition) * 0.2) * frame.width
+            tooltipPlacement = state.zonePosition < 2 ? .right : .left
+        case 3:
+            let centerPosition = 1
+            let offsetXScale = 0.2
+
+            let relativePosition = state.zonePosition - centerPosition
+            let offsetX = 0.5 - 0.088 + Double(relativePosition) * offsetXScale
+            left = CGFloat(offsetX) * frame.width
+            tooltipPlacement = .right
+        case 2:
+            left = state.zonePosition == 0 ? 0.318 * frame.width : 0.518 * frame.width
+            tooltipPlacement = state.zonePosition == 0 ? .left : .right
+        case 1:
+            left = (0.5 - 0.088) * frame.width
+            tooltipPlacement = .left
+        default:
+            // HDT's switch leaves the trigger at its post-Reset zero size, which can never be
+            // hovered, so no tooltip is shown at all.
+            resetRelatedCardsTrigger()
+            return
+        }
+
+        showRelatedCardsTooltip(relatedCards, effectCardId: effectCardId, frame: frame,
+                                left: left, top: top, width: width, height: height,
+                                placement: tooltipPlacement)
     }
-    
+
+    // Assemble screen layout as fractions of the 4:3 play area (x) and of the height (y), measured
+    // at 1920x1080. Each offered card stacks its trigger half over its effect half.
+    private static let assembleChoiceLefts: [CGFloat] = [0.096, 0.659]
+    private static let assembleHalfWidth: CGFloat = 0.262
+    private static let assembleHalfHeight: CGFloat = 0.104
+    private static let assembleTriggerHalfTop: CGFloat = 0.394
+    private static let assembleEffectHalfTop: CGFloat = 0.503
+    private static let assembleTargetLeft: CGFloat = 0.313
+    private static let assembleTargetTop: CGFloat = 0.19
+    private static let assembleTargetWidth: CGFloat = 0.44
+    private static let assembleTargetHeight: CGFloat = 0.496
+
+    func setRelatedCardsTrigger(_ state: AssembleStateArgs, effectCardId: String?) {
+        guard state.isShowing, let effectCardId, !effectCardId.isEmpty else {
+            resetRelatedCardsTrigger()
+            return
+        }
+        guard Settings.showPlayerRelatedCards else {
+            resetRelatedCardsTrigger()
+            return
+        }
+        guard let relatedCards = choiceRelatedCards(effectCardId: effectCardId) else {
+            resetRelatedCardsTrigger()
+            return
+        }
+
+        let frame = SizeHelper.hearthstoneWindow.frame
+
+        let left: CGFloat
+        let top: CGFloat
+        let width: CGFloat
+        let height: CGFloat
+        let tooltipPlacement: CardTooltipPlacement
+        let choiceIndex = state.hoveredChoiceIndex
+        if state.hoveredHalf > 0 && choiceIndex >= 0 && choiceIndex < Game.assembleChoiceLefts.count {
+            left = SizeHelper.getScaledXPos(Game.assembleChoiceLefts[choiceIndex], width: frame.width, ratio: SizeHelper.screenRatio)
+            top = frame.height * (state.hoveredHalf == 1 ? Game.assembleTriggerHalfTop : Game.assembleEffectHalfTop)
+            width = frame.height * Game.assembleHalfWidth
+            height = frame.height * Game.assembleHalfHeight
+            // Away from the center preview.
+            tooltipPlacement = choiceIndex == 0 ? .left : .right
+        } else {
+            left = SizeHelper.getScaledXPos(Game.assembleTargetLeft, width: frame.width, ratio: SizeHelper.screenRatio)
+            top = frame.height * Game.assembleTargetTop
+            width = frame.height * Game.assembleTargetWidth
+            height = frame.height * Game.assembleTargetHeight
+            tooltipPlacement = .right
+        }
+
+        showRelatedCardsTooltip(relatedCards, effectCardId: effectCardId, frame: frame,
+                                left: left, top: top, width: width, height: height,
+                                placement: tooltipPlacement)
+    }
+
     func handlePlayerMaxHealthChange(_ value: Int) {
         player.maxHealth = value
         updatePlayerResourcesWidget()
@@ -5268,6 +5926,11 @@ class Game: NSObject, PowerEventHandler {
         updateOpponentResourcesWidget()
     }
 
+    func handlePlayerMaxGoldChange(_ value: Int) {
+        player.maxGold = value
+        updatePlayerResourcesWidget()
+    }
+
     func handlePlayerCorpsesLeftChange(_ value: Int) {
         player.corpsesLeft = value
         updatePlayerResourcesWidget()
@@ -5284,7 +5947,10 @@ class Game: NSObject, PowerEventHandler {
 
     func updatePlayerResourcesWidget() {
         let shouldShowCorpsesLeft = Settings.showPlayerCorpsesCounter
-        updatePlayerResourcesWidget(player.maxHealth, player.maxMana, player.maxHandSize, shouldShowCorpsesLeft ? player.corpsesLeft : nil)
+        let shouldShowMaxGold = player.shouldShowMaxGold
+        updatePlayerResourcesWidget(player.maxHealth, player.maxMana, player.maxHandSize,
+                                    shouldShowCorpsesLeft ? player.corpsesLeft : nil,
+                                    shouldShowMaxGold ? player.maxGold : nil)
     }
 
     func updateOpponentResourcesWidget() {
@@ -5293,78 +5959,45 @@ class Game: NSObject, PowerEventHandler {
     }
 
     func resetPlayerResourcesWidgets(_ maxHealth: Int, _ maxMana: Int, _ maxHandSize: Int) {
-        if #available(macOS 10.15, *) {
-            DispatchQueue.main.async {
-                self.windowManager.playerPlayerResourcesOverlay?.viewModel.initialize(maxHealth, maxMana, maxHandSize)
-                self.windowManager.opponentPlayerResourcesOverlay?.viewModel.initialize(maxHealth, maxMana, maxHandSize)
-            }
+        DispatchQueue.main.async {
+            guard let viewModel = self.windowManager.rootOverlay?.viewModel else { return }
+            viewModel.playerResources.initialize(maxHealth, maxMana, maxHandSize)
+            viewModel.opponentResources.initialize(maxHealth, maxMana, maxHandSize)
         }
     }
 
-    func updatePlayerResourcesWidget(_ maxHealth: Int, _ maxMana: Int, _ maxHandSize: Int, _ corpsesLeft: Int? = nil) {
-        if #available(macOS 10.15, *) {
-            DispatchQueue.main.async {
-                self.windowManager.playerPlayerResourcesOverlay?.viewModel.updatePlayerResourcesWidget(maxHealth, maxMana, maxHandSize, corpsesLeft)
-            }
+    func updatePlayerResourcesWidget(_ maxHealth: Int, _ maxMana: Int, _ maxHandSize: Int,
+                                     _ corpsesLeft: Int? = nil, _ maxGold: Int? = nil) {
+        DispatchQueue.main.async {
+            self.windowManager.rootOverlay?.viewModel.playerResources.updatePlayerResourcesWidget(maxHealth, maxMana, maxHandSize, corpsesLeft, maxGold)
         }
     }
     
     func updateOpponentResourcesWidget(_ maxHealth: Int, _ maxMana: Int, _ maxHandSize: Int, _ corpsesLeft: Int?) {
-        if #available(macOS 10.15, *) {
-            DispatchQueue.main.async {
-                self.windowManager.opponentPlayerResourcesOverlay?.viewModel.updatePlayerResourcesWidget(maxHealth, maxMana, maxHandSize, corpsesLeft)
-            }
+        DispatchQueue.main.async {
+            self.windowManager.rootOverlay?.viewModel.opponentResources.updatePlayerResourcesWidget(maxHealth, maxMana, maxHandSize, corpsesLeft)
         }
     }
     
+    // shouldShowTracker is folded in here because the window show/hide this
+    // replaces applied it on top of the widget's own visibility flag.
     func updatePlayerResorucesWidgetVisibility() {
-        if #available(macOS 10.15, *) {
-            if isInMenu || !isMulliganDone() || isBattlegroundsMatch() {
-                windowManager.playerPlayerResourcesOverlay?.viewModel.visibility = false
-                windowManager.opponentPlayerResourcesOverlay?.viewModel.visibility = false
-            } else {
-                windowManager.playerPlayerResourcesOverlay?.viewModel.visibility = Settings.showPlayerMaxResources
-                windowManager.opponentPlayerResourcesOverlay?.viewModel.visibility = Settings.showOpponentMaxResources
-            }
+        guard let viewModel = windowManager.rootOverlay?.viewModel else { return }
+        if isInMenu || !isMulliganDone() || !shouldShowTracker {
+            viewModel.playerResources.isShown = false
+            viewModel.opponentResources.isShown = false
+        } else {
+            // Battlegrounds has a setting of its own, because the only thing
+            // the widget shows there is the max gold counter.
+            viewModel.playerResources.isShown = isBattlegroundsMatch()
+                ? Settings.showBattlegroundsMaxResources
+                : Settings.showPlayerMaxResources
+            viewModel.opponentResources.isShown = Settings.showOpponentMaxResources && !isBattlegroundsMatch()
         }
     }
 }
 
-// MARK: NSWindowDelegate functions
-extension Game: NSWindowDelegate {
-    
-    func windowDidResize(_ notification: Notification) {
-        
-        guard let window = notification.object as? NSWindow else { return }
-        
-        if window == self.windowManager.playerTracker.window {
-            self.updatePlayerTracker(reset: false)
-            onWindowMove(tracker: self.windowManager.playerTracker)
-        } else if window == self.windowManager.opponentTracker.window {
-            self.updateOpponentTracker(reset: false)
-            onWindowMove(tracker: self.windowManager.opponentTracker)
-        }
-    }
-    
-    func windowDidMove(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow else { return }
-        if window == self.windowManager.playerTracker.window {
-            onWindowMove(tracker: self.windowManager.playerTracker)
-        } else if window == self.windowManager.opponentTracker.window {
-            onWindowMove(tracker: self.windowManager.opponentTracker)
-        } else if window == self.windowManager.battlegroundsSession.window {
-            if !window.frame.isEmpty && !window.frame.isInfinite {
-                Settings.battlegroundsSessionFrame = window.frame
-            }
-        }
-    }
-    
-    private func onWindowMove(tracker: Tracker) {
-        if !tracker.isWindowLoaded || !tracker.hasValidFrame {return}
-        if tracker.playerType == .player {
-            Settings.playerTrackerFrame = tracker.window?.frame
-        } else {
-            Settings.opponentTrackerFrame = tracker.window?.frame
-        }
-    }
-}
+// The two deck trackers used to be windows of their own, and this extension kept
+// Settings.player/opponentTrackerFrame in step as they were dragged and resized.
+// They are RootOverlay children now, dragged on the canvas into the percentages
+// HDT stores (see TrackerPanelViewModel), so nothing here is left.

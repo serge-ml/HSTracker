@@ -90,11 +90,13 @@ struct TagChangeActions {
                 self.cantPlayChange(eventHandler: eventHandler, id: id, value: value, previous: prevValue)
             case .health:
                 self.healthChange(eventHandler: eventHandler, id: id, value: value, previous: prevValue)
-                self.drBoomsMonsterRebornHealth(eventHandler: eventHandler, id: id, value: value)
             case .atk:
                 self.opponentMalorneAtkChange(eventHandler: eventHandler, id: id, value: value, previous: prevValue)
             case .maxresources:
                 self.maxResourcesChange(eventHandler: eventHandler, id: id, value: value, previous: prevValue)
+            // bacon_max_gold is the cap, resources the gold the game shows
+            case .bacon_max_gold, .resources:
+                self.maxGoldChange(eventHandler: eventHandler, id: id)
             case .maxhandsize:
                 self.maxHandSizeChange(eventHandler: eventHandler, id: id, value: value, previous: prevValue)
             case .corpses:
@@ -131,6 +133,10 @@ struct TagChangeActions {
                 self.onHeroEntityChange(eventHandler: eventHandler, playerEntityId: id, heroEntityId: value)
             case .next_opponent_player_id:
                 self.onNextOpponentPlayerId(eventHandler: eventHandler, id: id, value: value)
+            case .bacon_evolution_card_id:
+                self.onBaconEvolutionCardIdChange(eventHandler: eventHandler, id: id)
+            case .bacon_global_old_god_dbid:
+                self.updateSessionPlayerDeity(eventHandler)
             default:
                 break
             }
@@ -156,7 +162,7 @@ struct TagChangeActions {
         }
 
         if prevValue == 1 && value == 0 {
-            eventHandler.isBattlegroundsCombatPhase = false
+            eventHandler.isBattlegroundsCombatPhase = true
             hideMinionPinningShop(eventHandler)
             if !eventHandler.isBattlegroundsDuosMatch() || eventHandler.duosWasOpponentHeroModified {
                 eventHandler.snapshotBattlegroundsBoardState()
@@ -170,9 +176,24 @@ struct TagChangeActions {
     // Both of HDT's combat-setup handlers collapse BgsMinionPinningShop as
     // combat opens - the shop is gone, so its markers must be too.
     private func hideMinionPinningShop(_ eventHandler: PowerEventHandler) {
-        guard #available(macOS 10.15, *), let game = eventHandler as? Game else { return }
+        guard let game = eventHandler as? Game else { return }
         DispatchQueue.main.async {
             game.windowManager.rootOverlay?.viewModel.battlegroundsMinionPinning.setShopVisible(false)
+        }
+    }
+
+    private func onBaconEvolutionCardIdChange(eventHandler: PowerEventHandler, id: Int) {
+        guard eventHandler.isBattlegroundsMatch() else { return }
+        guard let entity = eventHandler.entities[id] else { return }
+        guard entity.cardId == CardIds.NonCollectible.Neutral.SecretDeityDnt
+                && entity.isControlled(by: eventHandler.player.id) else { return }
+        updateSessionPlayerDeity(eventHandler)
+    }
+
+    private func updateSessionPlayerDeity(_ eventHandler: PowerEventHandler) {
+        guard let game = eventHandler as? Game else { return }
+        DispatchQueue.main.async {
+            game.windowManager.rootOverlay?.viewModel.battlegroundsSession.updatePlayerDeity()
         }
     }
 
@@ -218,20 +239,6 @@ struct TagChangeActions {
         if value != 1 {
             return
         }
-    }
-    
-    private func drBoomsMonsterRebornHealth(eventHandler: PowerEventHandler, id: Int, value: Int) {
-        if !BobsBuddyInvoker.currentCombatHasDrBoomsMonster {
-            return
-        }
-        guard let entity = eventHandler.entities[id] else {
-            return
-        }
-        if entity.cardId != CardIds.NonCollectible.Neutral.DrBoomsMonster
-            && entity.cardId != CardIds.NonCollectible.Neutral.DrBoomsMonster_DrBoomsMonster1 {
-            return
-        }
-        BobsBuddyInvoker.instance(gameId: eventHandler.gameId, turn: eventHandler.turnNumber())?.updateDrBoomsMonsterReborn(entity[.creator], value, entity.isControlled(by: eventHandler.player.id))
     }
     
     private func opponentMalorneAtkChange(eventHandler: PowerEventHandler, id: Int, value: Int, previous: Int) {
@@ -420,10 +427,8 @@ struct TagChangeActions {
         }
 
         if entity.isPlayer(eventHandler: eventHandler) && Mulligan.done.rawValue == value {
-            if #available(macOS 10.15, *) {
-                Task.detached {
-                    await eventHandler.handlePlayerMulliganDone()
-                }
+            Task.detached {
+                await eventHandler.handlePlayerMulliganDone()
             }
         }
 
@@ -468,24 +473,35 @@ struct TagChangeActions {
         }
     }
 
-    // The copy going to the enemy is created hidden and in SETASIDE, so the usual KnownCardIds
-    // guess (which skips SETASIDE) never claims it. Its DISPLAYED_CREATOR points back at
-    // Slime 'em! though, which is enough to name it while it is still on its way to hand.
+    // Both Ectoplasms carry a DISPLAYED_CREATOR pointing back at the Slime 'em! that made them,
+    // which is the one signal that catches each of them exactly once. The copy going to the
+    // enemy needs it to even be named: it is created hidden and in SETASIDE, so the usual
+    // KnownCardIds guess (which skips SETASIDE) never claims it.
     // Only DISPLAYED_CREATOR is used, not CREATOR: the same block also creates hidden SETASIDE
-    // copies of the enemy's slimed minions, and those never carry a DISPLAYED_CREATOR.
+    // copies of the slimed minions, and those never carry a DISPLAYED_CREATOR.
     private func ectoplasmCreated(eventHandler: PowerEventHandler, id: Int, value: Int) {
         if value == 0 {
             return
         }
-        guard let entity = eventHandler.entities[id], entity.cardId.isEmpty else {
+        guard let entity = eventHandler.entities[id] else {
             return
         }
         guard let creator = eventHandler.entities[value], creator.cardId == CardIds.Collectible.Priest.SlimeEm else {
             return
         }
 
-        entity.cardId = CardIds.NonCollectible.Priest.Slimeem_EctoplasmToken
-        entity.info.guessedCardState = .guessed
+        if entity.cardId.isEmpty {
+            entity.cardId = CardIds.NonCollectible.Priest.Slimeem_EctoplasmToken
+            entity.info.guessedCardState = .guessed
+        } else if entity.cardId != CardIds.NonCollectible.Priest.Slimeem_EctoplasmToken {
+            return
+        }
+
+        // Stored on the token, not on the player: each Ectoplasm resummons the board its own
+        // Slime 'em! destroyed, and several of them can sit in hand at once.
+        if entity.info.storedCardIds.count == 0, let slimedMinions = eventHandler.slimedMinions[entity[.controller]] {
+            entity.info.storedCardIds.append(contentsOf: slimedMinions)
+        }
     }
 
     private func creatorChanged(eventHandler: PowerEventHandler, id: Int, value: Int) {
@@ -610,7 +626,7 @@ struct TagChangeActions {
             logger.debug("Saw hero attack from \(entity.cardId)")
 
             if eventHandler.isBattlegroundsDuosMatch() {
-                _ = BobsBuddyInvoker.instance(gameId: eventHandler.gameId, turn: eventHandler.turnNumber())?.maybeRunDuosPartialCombat()
+                BobsBuddyInvoker.instance(gameId: eventHandler.gameId, turn: eventHandler.turnNumber())?.maybeRunDuosPartialCombat()
             }
         }
         eventHandler.handleProposedAttackerChange(entity: entity)
@@ -671,6 +687,23 @@ struct TagChangeActions {
             eventHandler.handlePlayerMaxManaChange(value)
         } else if entity.isControlled(by: eventHandler.opponent.id) || id == eventHandler.opponent.id {
             eventHandler.handleOpponentMaxManaChange(value)
+        }
+    }
+
+    private func maxGoldChange(eventHandler: PowerEventHandler, id: Int) {
+        if !eventHandler.isBattlegroundsMatch() {
+            return
+        }
+        guard let entity = eventHandler.entities[id] else {
+            return
+        }
+        if !entity.isControlled(by: eventHandler.player.id) {
+            return
+        }
+
+        let maxGold = entity[.bacon_max_gold]
+        if maxGold > 0 {
+            eventHandler.handlePlayerMaxGoldChange(maxGold)
         }
     }
 
@@ -972,6 +1005,13 @@ struct TagChangeActions {
         }
     }
 
+    private func updateBoardOrder(eventHandler: PowerEventHandler, entity: Entity, value: Int, prevValue: Int) {
+        if value == Zone.play.rawValue && prevValue != Zone.play.rawValue {
+            eventHandler.boardOrderCounter += 1
+            entity.info.boardOrder = eventHandler.boardOrderCounter
+        }
+    }
+
     private func zoneChange(eventHandler: PowerEventHandler, id: Int, value: Int, prevValue: Int) {
         guard id > 3 else { return }
         guard let entity = eventHandler.entities[id] else { return }
@@ -983,6 +1023,7 @@ struct TagChangeActions {
                 entity.info.originalZone = Zone(rawValue: value)
             }
         }
+        updateBoardOrder(eventHandler: eventHandler, entity: entity, value: value, prevValue: prevValue)
         
         let controller = entity[.controller]
         guard let zoneValue = Zone(rawValue: prevValue) else {
@@ -1526,6 +1567,11 @@ struct TagChangeActions {
         if eventHandler.isBattlegroundsMatch() && value > 0, let opponentEntity = eventHandler.opponentEntity {
             opponentEntity[.tavern_spell_attack_increase] = 0
             opponentEntity[.tavern_spell_health_increase] = 0
+            // The Blood Gem buff tags can carry over from the previous opponent the same way: the reveal
+            // only writes non-zero values, so an opponent with no buff keeps the previous opponent's
+            // value in BobsBuddyInvoker's max of enchant and tag.
+            opponentEntity[.bacon_bloodgembuffatkvalue] = 0
+            opponentEntity[.bacon_bloodgembuffhealthvalue] = 0
         }
     }
 

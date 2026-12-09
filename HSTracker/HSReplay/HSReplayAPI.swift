@@ -7,8 +7,8 @@
 //
 
 import Foundation
+import AppKit
 import OAuthSwift
-import PromiseKit
 import Mixpanel
 
 enum HSReplayError: Error {
@@ -85,13 +85,55 @@ class HSReplayAPI {
                         HSReplayAPI.claimAccount()
                     }
 
+                    NotificationCenter.default.post(name: Notification.Name(rawValue: Events.hsreplay_authenticated), object: nil)
                     handle()
                 case .failure(let error):
-                    // TODO: Better error handling
                     logger.info("HSReplay: OAuth failed \(error)")
+                    DispatchQueue.main.async {
+                        showLoginFailedMessage(error) { tryAgain in
+                            if tryAgain {
+                                oAuthAuthorize(handle: handle)
+                            }
+                        }
+                    }
                 }
             }
         )
+    }
+
+    // HDT's ShowLoginFailedMessage. There is no callback listener to fail here -
+    // the browser hands the code back through the hstracker:// URL scheme - so
+    // only its "cancelled" and "server" descriptions apply. Calls `completion`
+    // with true when the user asks to try again.
+    @MainActor
+    private static func showLoginFailedMessage(_ error: OAuthSwiftError, completion: @escaping (Bool) -> Void) {
+        let description: String
+        switch error {
+        case .cancelled, .accessDenied:
+            description = "MessageDialogs_LoginFailed_Description_Cancelled"
+        default:
+            description = "MessageDialogs_LoginFailed_Description_Server"
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = String.localizedString("MessageDialogs_LoginFailed_Title", comment: "")
+        alert.informativeText = String.localizedString(description, comment: "")
+        alert.addButton(withTitle: String.localizedString("MessageDialogs_LoginFailed_Button_TryAgain", comment: ""))
+        alert.addButton(withTitle: String.localizedString("MessageDialogs_LoginFailed_Button_Close", comment: ""))
+        // A sheet on the settings window the login was started from, rather than
+        // runModal(), which stalls the main queue until it is dismissed
+        // (Sentry HSTRACKER-MH). Showing the pane also brings the app back in
+        // front of the browser, which has focus after the login redirect, and
+        // reopens the window if it was closed in the meantime.
+        let preferences = AppDelegate.instance().preferences
+        preferences.show(preferencePane: .hsreplay)
+        guard let window = preferences.window else {
+            alert.showNonModal { completion($0 == .alertFirstButtonReturn) }
+            return
+        }
+        alert.beginSheetModal(for: window) { response in
+            completion(response == .alertFirstButtonReturn)
+        }
     }
     
     static func updateOAuthCredential() {
@@ -108,54 +150,34 @@ class HSReplayAPI {
     }
     
     static func startAuthorizedRequest(_ url: String, method: OAuthSwiftHTTPRequest.Method, parameters: OAuthSwift.Parameters = [:], headers: OAuthSwift.Headers? = nil, body: Data? = nil, onTokenRenewal: OAuthSwift.TokenRenewedHandler? = nil, completionHandler completion: @escaping OAuthSwiftHTTPRequest.CompletionHandler) {
-        
-        if let expiration = Settings.hsReplayOAuthTokenExpiration {
-            if expiration.timeIntervalSince(Date()) <= 0 {
-                logger.debug("OAuth token is expired, renewing")
-                
-                HSReplayAPI.oauthswift.renewAccessToken(withRefreshToken: HSReplayAPI.oauthswift.client.credential
-                    .oauthRefreshToken, completionHandler: { result in
-                        switch result {
-                        case .success(let (credential, _, parameters)):
-                            logger.debug("HSReplay: Refreshed OAuthToken")
-                            Settings.hsReplayOAuthToken =  credential.oauthToken
-                            Settings.hsReplayOAuthRefreshToken = credential.oauthRefreshToken
-                            Settings.hsReplayOAuthTokenExpiration = credential.oauthTokenExpiresAt
-                            Settings.hsReplayOAuthScope = parameters["scope"] as? String
-                            updateOAuthCredential()
-                            oauthswift.client.requestWithAutomaticAccessTokenRenewal(url: URL(string: url)!, method: method, parameters: parameters, headers: headers, accessTokenUrl: HSReplay.oAuthTokenUrl, onTokenRenewal: onTokenRenewal, completionHandler: completion)
-                        case .failure(let error):
-                            logger.error(error)
-                            // try again, just in case
-                            oauthswift.client.requestWithAutomaticAccessTokenRenewal(url: URL(string: url)!, method: method, parameters: parameters, headers: headers, accessTokenUrl: HSReplay.oAuthTokenUrl, onTokenRenewal: onTokenRenewal, completionHandler: completion)
+        // proceed even when the refresh failed, just in case
+        OAuthTokenRefresher.ensureFresh { _ in
+            let accessToken = oauthswift.client.credential.oauthToken
+            oauthswift.client.request(url, method: method, parameters: parameters, headers: headers, body: body) { result in
+                switch result {
+                case .success(let response):
+                    completion(.success(response))
+                case .failure(let error):
+                    switch error {
+                    case .tokenExpired:
+                        // only retry once
+                        guard onTokenRenewal != nil else {
+                            completion(.failure(error))
+                            return
                         }
-                    })
-                return
-            }
-        }
-        oauthswift.client.request(url, method: method, parameters: parameters, headers: headers, body: body) { result in
-            switch result {
-            case .success(let response):
-                completion(.success(response))
-            case .failure(let error):
-                switch error {
-                case .tokenExpired:
-                    if let onTokenRenewal {
-                        oauthswift.renewAccessToken(withRefreshToken: HSReplayAPI.oauthswift.client.credential
-                            .oauthRefreshToken, completionHandler: { result in
-                                switch result {
-                                case .success(let (credential, _, _)):
-                                    onTokenRenewal(.success(credential))
-                                    startAuthorizedRequest(url, method: method, parameters: parameters, headers: headers, body: body, onTokenRenewal: nil, completionHandler: completion)
-                                case .failure(let error):
-                                    completion(.failure(.tokenExpired(error: error)))
-                                }
-                            })
+                        logger.warning("Access token was rejected, refreshing and retrying...")
+                        OAuthTokenRefresher.refreshRejected(accessToken) { success in
+                            guard success else {
+                                completion(.failure(error))
+                                return
+                            }
+                            startAuthorizedRequest(url, method: method, parameters: parameters, headers: headers, body: body, onTokenRenewal: nil, completionHandler: completion)
+                        }
+                    case .requestError:
+                        completion(.failure(error))
+                    default:
+                        completion(.failure(.tokenExpired(error: nil)))
                     }
-                case .requestError:
-                    completion(.failure(error))
-                default:
-                    completion(.failure(.tokenExpired(error: nil)))
                 }
             }
         }
@@ -207,21 +229,21 @@ class HSReplayAPI {
     //        }
     //    }
     
-    static func claimBattleTag(account_hi: Int64, account_lo: Int64, battleTag: String) -> Promise<ClaimBlizzardAccountResponse> {
-        return Promise<ClaimBlizzardAccountResponse> { seal in
+    static func claimBattleTag(account_hi: Int64, account_lo: Int64, battleTag: String) async -> ClaimBlizzardAccountResponse {
+        return await withCheckedContinuation { continuation in
             startAuthorizedRequest("\(HSReplay.claimBattleTagUrl)/\(account_hi)/\(account_lo)/", method: .POST,
                                    parameters: ["battletag": battleTag], headers: defaultHeaders,
                                    onTokenRenewal: tokenRenewalHandler,
                                    completionHandler: { result in
                 switch result {
                 case .success:
-                    seal.fulfill(.success)
+                    continuation.resume(returning: .success)
                 case .failure(let error):
                     logger.error(error)
                     if error.description.contains("account_already_claimed") {
-                        seal.fulfill(.tokenAlreadyClaimed)
+                        continuation.resume(returning: .tokenAlreadyClaimed)
                     } else {
-                        seal.fulfill(.error)
+                        continuation.resume(returning: .error)
                     }
                 }
             }
@@ -367,12 +389,11 @@ class HSReplayAPI {
     //        }
     //    }
     
-    private static func getUploadCollectionToken(collectionType: CollectionType) -> Promise<String> {
-        return Promise<String> { seal in
-            guard let accountId = MirrorHelper.getAccountId() else {
-                seal.reject(HSReplayError.missingAccount)
-                return
-            }
+    private static func getUploadCollectionToken(collectionType: CollectionType) async throws -> String {
+        guard let accountId = MirrorHelper.getAccountId() else {
+            throw HSReplayError.missingAccount
+        }
+        return try await withCheckedThrowingContinuation { continuation in
             startAuthorizedRequest("\(HSReplay.collectionTokensUrl)", method: .POST, parameters: ["account_hi": accountId.hi, "account_lo": accountId.lo, "type": collectionType == .constructed ? "CONSTRUCTED" : "MERCENARIES"], headers: defaultHeaders, onTokenRenewal: tokenRenewalHandler,
                                    completionHandler: { result in
                 switch result {
@@ -380,17 +401,17 @@ class HSReplayAPI {
                     do {
                         guard let json = try response.jsonObject() as? [String: Any], let token = json["url"] as? String else {
                             logger.error("HSReplay: Unexpected JSON \(String(describing: response.string))")
-                            seal.reject(HSReplayError.collectionUploadMissingURL)
+                            continuation.resume(throwing: HSReplayError.collectionUploadMissingURL)
                             return
                         }
                         logger.info("HSReplay: obtained new collection upload json: \(json)")
-                        seal.fulfill(token)
+                        continuation.resume(returning: token)
                     } catch {
-                        seal.reject(HSReplayError.missingAccount)
+                        continuation.resume(throwing: HSReplayError.missingAccount)
                     }
                 case .failure(let error):
                     logger.error(error)
-                    seal.reject(HSReplayError.authorizationTokenNotSet)
+                    continuation.resume(throwing: HSReplayError.authorizationTokenNotSet)
                 }
             })
         }
@@ -432,32 +453,14 @@ class HSReplayAPI {
     //        }
     //    }
     
-    private static func uploadCollectionInternal(collection: CollectionBase, url: String, seal: Resolver<Bool>) {
-        let upload = Http(url: url)
+    static func uploadCollection(collection: CollectionBase, collectionType: CollectionType) async throws -> Bool {
+        let url = try await getUploadCollectionToken(collectionType: collectionType)
         let enc = JSONEncoder()
         enc.outputFormatting = .sortedKeys
-        if let data = try? enc.encode(collection) {
-            upload.uploadPromise(method: .put, headers: [ "Content-Type": "application/json" ], data: data).done { data in
-                if data != nil {
-                    seal.fulfill(true)
-                }
-            }.catch { error in
-                logger.error(error)
-                seal.fulfill(false)
-            }
-        } else {
-            seal.fulfill(false)
+        guard let data = try? enc.encode(collection) else {
+            return false
         }
-    }
-    
-    static func uploadCollection(collection: CollectionBase, collectionType: CollectionType) -> Promise<Bool> {
-        return Promise<Bool> { seal in
-            getUploadCollectionToken(collectionType: collectionType).done { url in
-                uploadCollectionInternal(collection: collection, url: url, seal: seal)
-            }.catch { error in
-                seal.reject(error)
-            }
-        }
+        return await Http(url: url).uploadAsync(method: .put, headers: [ "Content-Type": "application/json" ], data: data) != nil
     }
     
     static func parseResponse<T: Decodable>(data: Data, defaultValue: T) -> T {
@@ -482,38 +485,28 @@ class HSReplayAPI {
         }
     }
     
-    static func getAccount() -> Promise<GetAccountResult> {
-        return Promise<GetAccountResult> { seal in
+    static func getAccount() async -> GetAccountResult {
+        return await withCheckedContinuation { continuation in
             startAuthorizedRequest("\(HSReplay.accountUrl)", method: .GET, parameters: [:], headers: defaultHeaders, onTokenRenewal: tokenRenewalHandler, completionHandler: { result in
                 switch result {
                 case .success(let response):
                     if let ad = parseAccountData(data: response.data) {
                         accountData = ad
-                        seal.fulfill(.success(account: ad))
+                        NotificationCenter.default.post(name: Notification.Name(rawValue: Events.hsreplay_account_data_updated), object: nil)
+                        continuation.resume(returning: .success(account: ad))
                     } else {
                         accountData = nil
-                        seal.fulfill(.failed)
+                        continuation.resume(returning: .failed)
                     }
                 case .failure(let error):
                     accountData = nil
                     logger.error(error)
-                    seal.fulfill(.failed)
+                    continuation.resume(returning: .failed)
                 }
             })
         }
     }
     
-    @available(macOS 10.15.0, *)
-    static func getAccountAsync() async -> GetAccountResult {
-        await withCheckedContinuation { continuation in
-            _ = getAccount().map { result in
-                continuation.resume(returning: result)
-                return
-            }
-        }
-    }
-    
-    @available(macOS 10.15.0, *)
     static func getTier7HeroPickStats(parameters: BattlegroundsHeroPickStatsParams) async -> BattlegroundsHeroPickStats? {
         return await withCheckedContinuation { continuation in
             let encoder = JSONEncoder()
@@ -542,43 +535,32 @@ class HSReplayAPI {
         }
     }
     
-    @available(macOS 10.15.0, *)
     static func getTier7HeroPickStats(token: String?, parameters: BattlegroundsHeroPickStatsParams) async -> BattlegroundsHeroPickStats? {
         guard let token = token else {
             return nil
         }
-        return await withCheckedContinuation { continuation in
-            let encoder = JSONEncoder()
-            var body: Data?
-            do {
-                body = try encoder.encode(parameters)
-                if let body = body {
-                    logger.debug("Sending hero picks request: \(String(data: body, encoding: .utf8) ?? "ERROR")")
-                }
-            } catch {
-                logger.error(error)
+        let encoder = JSONEncoder()
+        var body: Data?
+        do {
+            body = try encoder.encode(parameters)
+            if let body = body {
+                logger.debug("Sending hero picks request: \(String(data: body, encoding: .utf8) ?? "ERROR")")
             }
-            guard let body = body else {
-                continuation.resume(returning: nil)
-                return
-            }
-            let http = Http(url: "\(HSReplay.tier7HeroPickStatsUrl)")
-            _ = http.uploadPromise(method: .post, headers: ["Content-Type": "application/json", "X-Trial-Token": token], data: body).done { response in
-                guard let data = response as? Data else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                logger.debug("Response: \(String(data: data, encoding: .utf8) ?? "FAILED")")
-                let bqs: BattlegroundsHeroPickStats? = parseResponse(data: data, defaultValue: nil)
-                continuation.resume(returning: bqs)
-            }.catch { error in
-                logger.error(error)
-                continuation.resume(returning: nil)
-            }
+        } catch {
+            logger.error(error)
         }
+        guard let body = body else {
+            return nil
+        }
+        let http = Http(url: "\(HSReplay.tier7HeroPickStatsUrl)")
+        guard let data = await http.uploadAsync(method: .post, headers: ["Content-Type": "application/json", "X-Trial-Token": token], data: body) else {
+            return nil
+        }
+        logger.debug("Response: \(String(data: data, encoding: .utf8) ?? "FAILED")")
+        let bqs: BattlegroundsHeroPickStats? = parseResponse(data: data, defaultValue: nil)
+        return bqs
     }
     
-    @available(macOS 10.15.0, *)
     static func getTier7DuosHeroPickStats(parameters: BattlegroundsHeroPickStatsParams) async -> BattlegroundsHeroPickStats? {
         return await withCheckedContinuation { continuation in
             let encoder = JSONEncoder()
@@ -607,43 +589,32 @@ class HSReplayAPI {
         }
     }
     
-    @available(macOS 10.15.0, *)
     static func getTier7DuosHeroPickStats(token: String?, parameters: BattlegroundsHeroPickStatsParams) async -> BattlegroundsHeroPickStats? {
         guard let token = token else {
             return nil
         }
-        return await withCheckedContinuation { continuation in
-            let encoder = JSONEncoder()
-            var body: Data?
-            do {
-                body = try encoder.encode(parameters)
-                if let body = body {
-                    logger.debug("Sending hero picks request: \(String(data: body, encoding: .utf8) ?? "ERROR")")
-                }
-            } catch {
-                logger.error(error)
+        let encoder = JSONEncoder()
+        var body: Data?
+        do {
+            body = try encoder.encode(parameters)
+            if let body = body {
+                logger.debug("Sending hero picks request: \(String(data: body, encoding: .utf8) ?? "ERROR")")
             }
-            guard let body = body else {
-                continuation.resume(returning: nil)
-                return
-            }
-            let http = Http(url: "\(HSReplay.tier7DuosHeroPickStatsUrl)")
-            _ = http.uploadPromise(method: .post, headers: ["Content-Type": "application/json", "X-Trial-Token": token], data: body).done { response in
-                guard let data = response as? Data else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                logger.debug("Response: \(String(data: data, encoding: .utf8) ?? "FAILED")")
-                let bqs: BattlegroundsHeroPickStats? = parseResponse(data: data, defaultValue: nil)
-                continuation.resume(returning: bqs)
-            }.catch { error in
-                logger.error(error)
-                continuation.resume(returning: nil)
-            }
+        } catch {
+            logger.error(error)
         }
+        guard let body = body else {
+            return nil
+        }
+        let http = Http(url: "\(HSReplay.tier7DuosHeroPickStatsUrl)")
+        guard let data = await http.uploadAsync(method: .post, headers: ["Content-Type": "application/json", "X-Trial-Token": token], data: body) else {
+            return nil
+        }
+        logger.debug("Response: \(String(data: data, encoding: .utf8) ?? "FAILED")")
+        let bqs: BattlegroundsHeroPickStats? = parseResponse(data: data, defaultValue: nil)
+        return bqs
     }
     
-    @available(macOS 10.15.0, *)
     static func getTier7QuestStats(parameters: BattlegroundsQuestPickParams) async -> [BattlegroundsQuestStats]? {
         return await withCheckedContinuation { continuation in
             let encoder = JSONEncoder()
@@ -671,43 +642,32 @@ class HSReplayAPI {
         }
     }
     
-    @available(macOS 10.15.0, *)
     static func getTier7QuestStats(token: String?, parameters: BattlegroundsQuestPickParams) async -> [BattlegroundsQuestStats]? {
         guard let token = token else {
             return nil
         }
-        return await withCheckedContinuation { continuation in
-            let encoder = JSONEncoder()
-            var body: Data?
-            do {
-                body = try encoder.encode(parameters)
-                if let body = body {
-                    logger.debug("Sending quest rewards request: \(String(data: body, encoding: .utf8) ?? "ERROR")")
-                }
-            } catch {
-                logger.error(error)
+        let encoder = JSONEncoder()
+        var body: Data?
+        do {
+            body = try encoder.encode(parameters)
+            if let body = body {
+                logger.debug("Sending quest rewards request: \(String(data: body, encoding: .utf8) ?? "ERROR")")
             }
-            guard let body = body else {
-                continuation.resume(returning: nil)
-                return
-            }
-            let http = Http(url: "\(HSReplay.tier7QuestStatsUrl)")
-            _ = http.uploadPromise(method: .post, headers: ["Content-Type": "application/json", "X-Trial-Token": token], data: body).done { response in
-                guard let data = response as? Data else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                logger.debug("Response: \(String(data: data, encoding: .utf8) ?? "FAILED")")
-                let bqs: [BattlegroundsQuestStats]? = parseResponse(data: data, defaultValue: nil)
-                continuation.resume(returning: bqs)
-            }.catch { error in
-                logger.error(error)
-                continuation.resume(returning: nil)
-            }
+        } catch {
+            logger.error(error)
         }
+        guard let body = body else {
+            return nil
+        }
+        let http = Http(url: "\(HSReplay.tier7QuestStatsUrl)")
+        guard let data = await http.uploadAsync(method: .post, headers: ["Content-Type": "application/json", "X-Trial-Token": token], data: body) else {
+            return nil
+        }
+        logger.debug("Response: \(String(data: data, encoding: .utf8) ?? "FAILED")")
+        let bqs: [BattlegroundsQuestStats]? = parseResponse(data: data, defaultValue: nil)
+        return bqs
     }
     
-    @available(macOS 10.15.0, *)
     static func getAllTimeBGsMMR(hi: Int64, lo: Int) async -> Tier7AllTime? {
         return await withCheckedContinuation { continuation in
             startAuthorizedRequest("\(HSReplay.tier7AllTimeMMR)", method: .GET, parameters: ["account_hi": hi, "account_lo": lo], completionHandler: { result in
@@ -725,7 +685,6 @@ class HSReplayAPI {
         }
     }
     
-    @available(macOS 10.15.0, *)
     static func getPlayerTrialStatus(name: String, hi: Int64, lo: Int64) async -> PlayerTrialStatus? {
         return await withCheckedContinuation { continuation in
             startAuthorizedRequest("\(HSReplay.playerTrial)\(name)/?account_hi=\(hi)&account_lo=\(lo)", method: .GET, parameters: [:], completionHandler: { result in
@@ -743,7 +702,6 @@ class HSReplayAPI {
         }
     }
     
-    @available(macOS 10.15.0, *)
     static func activatePlayerTrial(name: String, hi: Int64, lo: Int64) async -> PlayerTrialActivation? {
         return await withCheckedContinuation { continuation in
             startAuthorizedRequest("\(HSReplay.playerTrial)\(name)/?account_hi=\(hi)&account_lo=\(lo)", method: .POST, parameters: [:], completionHandler: { result in
@@ -764,7 +722,6 @@ class HSReplayAPI {
         }
     }
     
-    @available(macOS 10.15.0, *)
     static func getMulliganGuideData(parameters: MulliganGuideParams) async -> MulliganGuideData? {
         return await withCheckedContinuation { continuation in
             let encoder = JSONEncoder()
@@ -798,7 +755,6 @@ class HSReplayAPI {
         }
     }
     
-    @available(macOS 10.15.0, *)
     static func getConstructedMulliganV2(parameters: MulliganV2Params) async -> MulliganV2Data? {
         return await withCheckedContinuation { continuation in
             let encoder = JSONEncoder()
@@ -835,43 +791,56 @@ class HSReplayAPI {
     // Trial-token variant, matching getTier7HeroPickStats(token:parameters:) -
     // an unauthenticated request carrying the trial token in a header
     // instead of the user's own OAuth session.
-    @available(macOS 10.15.0, *)
     static func getConstructedMulliganV2(token: String?, parameters: MulliganV2Params) async -> MulliganV2Data? {
         guard let token else {
             return nil
         }
-        return await withCheckedContinuation { continuation in
-            let encoder = JSONEncoder()
-            var body: Data?
-            do {
-                body = try encoder.encode(parameters)
-                if let body = body {
-                    logger.debug("Sending mulligan guide v2 data request (trial): \(String(data: body, encoding: .utf8) ?? "ERROR")")
-                }
-            } catch {
-                logger.error(error)
+        let encoder = JSONEncoder()
+        var body: Data?
+        do {
+            body = try encoder.encode(parameters)
+            if let body = body {
+                logger.debug("Sending mulligan guide v2 data request (trial): \(String(data: body, encoding: .utf8) ?? "ERROR")")
             }
-            guard let body = body else {
-                continuation.resume(returning: nil)
-                return
-            }
-            let http = Http(url: "\(HSReplay.constructedMulliganGuideV2)")
-            _ = http.uploadPromise(method: .post, headers: ["Content-Type": "application/json", "X-Trial-Token": token], data: body).done { response in
-                guard let data = response as? Data else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                logger.debug("Response data (trial): \(String(data: data, encoding: .utf8) ?? "FAILED")")
-                let bqs: MulliganV2Data? = parseResponse(data: data, defaultValue: nil)
-                continuation.resume(returning: bqs)
-            }.catch { error in
-                logger.error(error)
-                continuation.resume(returning: nil)
-            }
+        } catch {
+            logger.error(error)
         }
+        guard let body = body else {
+            return nil
+        }
+        let http = Http(url: "\(HSReplay.constructedMulliganGuideV2)")
+        guard let data = await http.uploadAsync(method: .post, headers: ["Content-Type": "application/json", "X-Trial-Token": token], data: body) else {
+            return nil
+        }
+        logger.debug("Response data (trial): \(String(data: data, encoding: .utf8) ?? "FAILED")")
+        let bqs: MulliganV2Data? = parseResponse(data: data, defaultValue: nil)
+        return bqs
     }
 
-    @available(macOS 10.15.0, *)
+    // ApiWrapper.PostBattlegroundsTavernPoolObservation: fire and forget, with
+    // failures only logged in debug builds.
+    static func postBattlegroundsTavernPoolObservation(parameters: BattlegroundsTavernPoolObservationParams) {
+        guard let url = URL(string: HSReplay.battlegroundsTavernPoolObservationsUrl) else {
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        do {
+            request.httpBody = try JSONEncoder().encode(parameters)
+        } catch {
+            logger.error(error)
+            return
+        }
+        URLSession.shared.dataTask(with: request) { _, _, error in
+#if DEBUG
+            if let error {
+                logger.error(error)
+            }
+#endif
+        }.resume()
+    }
+
     static func getMulliganGuideStatus(parameters: MulliganGuideStatusParams) async -> MulliganGuideStatusData? {
         return await withCheckedContinuation { continuation in
             let encoder = JSONEncoder()
@@ -905,7 +874,6 @@ class HSReplayAPI {
         }
     }
 
-    @available(macOS 10.15.0, *)
     static func getMulliganV2Status(parameters: MulliganV2StatusParams) async -> MulliganV2StatusData? {
         return await withCheckedContinuation { continuation in
             let encoder = JSONEncoder()
@@ -939,7 +907,6 @@ class HSReplayAPI {
         }
     }
 
-    @available(macOS 10.15.0, *)
     static func getTier7CompStats(parameters: BattlegroundsCompStatsParams) async -> BattlegroundsCompStats? {
         return await withCheckedContinuation { continuation in
             let encoder = JSONEncoder()
@@ -968,46 +935,35 @@ class HSReplayAPI {
         }
     }
     
-    @available(macOS 10.15.0, *)
     static func getTier7CompStats(token: String?, parameters: BattlegroundsCompStatsParams) async -> BattlegroundsCompStats? {
         guard let token = token else {
             return nil
         }
-        return await withCheckedContinuation { continuation in
-            let encoder = JSONEncoder()
-            var body: Data?
-            do {
-                body = try encoder.encode(parameters)
-                if let body = body {
-                    logger.debug("Sending quest rewards request: \(String(data: body, encoding: .utf8) ?? "ERROR")")
-                }
-            } catch {
-                logger.error(error)
+        let encoder = JSONEncoder()
+        var body: Data?
+        do {
+            body = try encoder.encode(parameters)
+            if let body = body {
+                logger.debug("Sending quest rewards request: \(String(data: body, encoding: .utf8) ?? "ERROR")")
             }
-            guard let body = body else {
-                continuation.resume(returning: nil)
-                return
-            }
-            let http = Http(url: "\(HSReplay.tier7CompStatsUrl)")
-            _ = http.uploadPromise(method: .post, headers: ["Content-Type": "application/json", "X-Trial-Token": token], data: body).done { response in
-                guard let data = response as? Data else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                logger.debug("Response: \(String(data: data, encoding: .utf8) ?? "FAILED")")
-                let bqs: BattlegroundsCompStats? = parseResponse(data: data, defaultValue: nil)
-                continuation.resume(returning: bqs)
-            }.catch { error in
-                logger.error(error)
-                continuation.resume(returning: nil)
-            }
+        } catch {
+            logger.error(error)
         }
+        guard let body = body else {
+            return nil
+        }
+        let http = Http(url: "\(HSReplay.tier7CompStatsUrl)")
+        guard let data = await http.uploadAsync(method: .post, headers: ["Content-Type": "application/json", "X-Trial-Token": token], data: body) else {
+            return nil
+        }
+        logger.debug("Response: \(String(data: data, encoding: .utf8) ?? "FAILED")")
+        let bqs: BattlegroundsCompStats? = parseResponse(data: data, defaultValue: nil)
+        return bqs
     }
     
     // Mirrors BattlegroundsInspirationViewModel.MakeRequest. Two variants, as
     // with the comp stats above: OAuth for accounts that own Tier7, an
     // X-Trial-Token header for accounts riding a trial.
-    @available(macOS 10.15.0, *)
     static func getBattlegroundsInspiration(parameters: BattlegroundsInspirationParams) async -> BattlegroundsInspiration? {
         return await withCheckedContinuation { continuation in
             var body: Data?
@@ -1032,76 +988,42 @@ class HSReplayAPI {
         }
     }
 
-    @available(macOS 10.15.0, *)
     static func getBattlegroundsInspiration(token: String?, parameters: BattlegroundsInspirationParams) async -> BattlegroundsInspiration? {
         guard let token else {
             return nil
         }
-        return await withCheckedContinuation { continuation in
-            var body: Data?
-            do {
-                body = try JSONEncoder().encode(parameters)
-                if let body {
-                    logger.debug("Sending inspiration request: \(String(data: body, encoding: .utf8) ?? "ERROR")")
-                }
-            } catch {
-                logger.error(error)
+        var body: Data?
+        do {
+            body = try JSONEncoder().encode(parameters)
+            if let body {
+                logger.debug("Sending inspiration request: \(String(data: body, encoding: .utf8) ?? "ERROR")")
             }
-            guard let body else {
-                continuation.resume(returning: nil)
-                return
-            }
-            let http = Http(url: "\(HSReplay.battlegroundsInspirationUrl)")
-            _ = http.uploadPromise(method: .post, headers: ["Content-Type": "application/json", "X-Trial-Token": token], data: body).done { response in
-                guard let data = response as? Data else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let inspiration: BattlegroundsInspiration? = parseResponse(data: data, defaultValue: nil)
-                continuation.resume(returning: inspiration)
-            }.catch { error in
-                logger.error(error)
-                continuation.resume(returning: nil)
-            }
+        } catch {
+            logger.error(error)
         }
+        guard let body else {
+            return nil
+        }
+        let http = Http(url: "\(HSReplay.battlegroundsInspirationUrl)")
+        guard let data = await http.uploadAsync(method: .post, headers: ["Content-Type": "application/json", "X-Trial-Token": token], data: body) else {
+            return nil
+        }
+        let inspiration: BattlegroundsInspiration? = parseResponse(data: data, defaultValue: nil)
+        return inspiration
     }
 
-    // Builds the query string by hand (rather than passing a parameters dict
-    // to startAuthorizedRequest/Http) so `minion_types` can be repeated once
-    // per value - matching the HSReplayNET client exactly (it appends
-    // "&minion_types={type}" in a loop) - instead of relying on either
-    // library's own array-parameter serialization, which isn't guaranteed to
-    // produce the same wire format.
-    private static func compGuidesQuery(gameLanguage: String, minionTypes: [Int]) -> String {
-        var query = "?game_language=\(gameLanguage)"
-        for type in minionTypes {
-            query += "&minion_types=\(type)"
-        }
-        return query
-    }
-
-    @available(macOS 10.15.0, *)
     static func getCompGuides(gameLanguage: String) async -> BattlegroundsCompGuidesData? {
-        return await withCheckedContinuation { continuation in
-            let http = Http(url: "\(HSReplay.compGuidesUrl)?game_language=\(gameLanguage)")
-            _ = http.getPromise(method: .get).done { data in
-                guard let data = data else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let guides: BattlegroundsCompGuidesData? = parseResponse(data: data, defaultValue: nil)
-                continuation.resume(returning: guides)
-            }.catch { error in
-                logger.error(error)
-                continuation.resume(returning: nil)
-            }
+        let http = Http(url: "\(HSReplay.compGuidesUrl)?game_language=\(gameLanguage)")
+        guard let data = await http.getAsync() else {
+            return nil
         }
+        let guides: BattlegroundsCompGuidesData? = parseResponse(data: data, defaultValue: nil)
+        return guides
     }
 
-    @available(macOS 10.15.0, *)
-    static func getTier7CompGuides(gameLanguage: String, minionTypes: [Int]) async -> BattlegroundsTier7CompGuidesData? {
+    static func getTier7CompGuides(parameters: BattlegroundsCompGuidesParams) async -> BattlegroundsTier7CompGuidesData? {
         return await withCheckedContinuation { continuation in
-            let url = "\(HSReplay.tier7CompGuidesUrl)\(compGuidesQuery(gameLanguage: gameLanguage, minionTypes: minionTypes))"
+            let url = "\(HSReplay.tier7CompGuidesUrl)\(parameters.queryString)"
             startAuthorizedRequest(url, method: .GET, parameters: [:], completionHandler: { result in
                 switch result {
                 case .success(let response):
@@ -1117,32 +1039,135 @@ class HSReplayAPI {
         }
     }
 
-    @available(macOS 10.15.0, *)
-    static func getTier7CompGuides(token: String?, gameLanguage: String, minionTypes: [Int]) async -> BattlegroundsTier7CompGuidesData? {
+    static func getTier7CompGuides(token: String?, parameters: BattlegroundsCompGuidesParams) async -> BattlegroundsTier7CompGuidesData? {
         guard let token = token else {
             return nil
         }
-        return await withCheckedContinuation { continuation in
-            let url = "\(HSReplay.tier7CompGuidesUrl)\(compGuidesQuery(gameLanguage: gameLanguage, minionTypes: minionTypes))"
-            let http = Http(url: url)
-            _ = http.getPromise(method: .get, headers: ["X-Trial-Token": token]).done { data in
-                guard let data = data else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let guides: BattlegroundsTier7CompGuidesData? = parseResponse(data: data, defaultValue: nil)
-                continuation.resume(returning: guides)
-            }.catch { error in
-                logger.error(error)
-                continuation.resume(returning: nil)
+        let url = "\(HSReplay.tier7CompGuidesUrl)\(parameters.queryString)"
+        let http = Http(url: url)
+        guard let data = await http.getAsync(headers: ["X-Trial-Token": token]) else {
+            return nil
+        }
+        let guides: BattlegroundsTier7CompGuidesData? = parseResponse(data: data, defaultValue: nil)
+        return guides
+    }
+
+    // MARK: - Arenasmith
+    //
+    // The three pick endpoints go out over OAuth when the user is signed in and
+    // plain otherwise - there is no X-Trial-Token here, unlike the Tier7 routes.
+    // Arena trials are resolved server-side from account_lo plus deck_id, so an
+    // anonymous request from a player with trials left is still served.
+
+    /// `logResponse` dumps the raw body before decoding, for when the decoded
+    /// model loses something the JSON text still has - key order, say, which is
+    /// gone the moment an object becomes a Swift Dictionary. Off by default;
+    /// pass it at a call site while investigating.
+    private static func postArena<P: Encodable, R: Decodable>(url: String, parameters: P, as: R.Type,
+                                                              logResponse: Bool = false) async -> R? {
+        let encoder = JSONEncoder()
+        var body: Data?
+        do {
+            body = try encoder.encode(parameters)
+            if let body {
+                logger.debug("Arena request to \(url): \(String(data: body, encoding: .utf8) ?? "ERROR")")
+            }
+        } catch {
+            logger.error(error)
+            return nil
+        }
+        guard let body else { return nil }
+
+        if accountData != nil && isFullyAuthenticated {
+            return await withCheckedContinuation { continuation in
+                startAuthorizedRequest(url, method: .POST, headers: ["Content-Type": "application/json"], body: body, completionHandler: { result in
+                    switch result {
+                    case .success(let response):
+                        if logResponse {
+                            logger.debug("Arena response from \(url): \(String(data: response.data, encoding: .utf8) ?? "ERROR")")
+                        }
+                        let parsed: R? = parseResponse(data: response.data, defaultValue: nil)
+                        continuation.resume(returning: parsed)
+                    case .failure(let error):
+                        logger.error(error)
+                        continuation.resume(returning: nil)
+                    }
+                })
             }
         }
+
+        let http = Http(url: url)
+        guard let data = await http.uploadAsync(method: .post, headers: ["Content-Type": "application/json"], data: body) else {
+            return nil
+        }
+        if logResponse {
+            logger.debug("Arena response from \(url): \(String(data: data, encoding: .utf8) ?? "ERROR")")
+        }
+        let parsed: R? = parseResponse(data: data, defaultValue: nil)
+        return parsed
+    }
+
+    private static func getArenaJson<R: Decodable>(url: String, as: R.Type) async -> R? {
+        let http = Http(url: url)
+        guard let data = await http.getAsync() else {
+            return nil
+        }
+        let parsed: R? = parseResponse(data: data, defaultValue: nil)
+        return parsed
+    }
+
+    static func getArenaHeroPickStats(parameters: ArenaHeroPickParams) async -> ArenaHeroPickApiResponse? {
+        return await postArena(url: HSReplay.arenaHeroPickUrl, parameters: parameters,
+                               as: ArenaHeroPickApiResponse.self)
+    }
+
+    static func getArenaCardPickStats(parameters: ArenaCardPickParams) async -> ArenaCardPickApiResponse? {
+        return await postArena(url: HSReplay.arenaCardPickUrl, parameters: parameters, as: ArenaCardPickApiResponse.self)
+    }
+
+    static func scoreArenaDeck(parameters: ArenaScoreDeckParams) async -> ArenaCardStats? {
+        return await postArena(url: HSReplay.arenaScoreDeckUrl, parameters: parameters, as: ArenaCardStats.self)
+    }
+
+    static func getArenaTrialStatus(hi: Int64, lo: Int64) async -> ArenaTrialStatus? {
+        return await getArenaJson(url: "\(HSReplay.arenaTrialsUrl)?account_hi=\(hi)&account_lo=\(lo)", as: ArenaTrialStatus.self)
+    }
+
+    static func getArenasmithStatus() async -> ArenasmithStatus? {
+        return await getArenaJson(url: HSReplay.arenasmithStatusUrl, as: ArenasmithStatus.self)
+    }
+
+    /// The signed-in route, HSReplay-API-Client's `OAuthClient.GetArenaPackages()`.
+    ///
+    /// The account is the whole request here - the packages are the ones the server
+    /// has for that player's current run - so this overload takes no parameters.
+    static func getArenaPackages() async -> ArenaPackages? {
+        return await withCheckedContinuation { continuation in
+            startAuthorizedRequest(HSReplay.arenaCardPackagesUrl, method: .GET, parameters: [:], completionHandler: { result in
+                switch result {
+                case .success(let response):
+                    let parsed: ArenaPackages? = parseResponse(data: response.data, defaultValue: nil)
+                    continuation.resume(returning: parsed)
+                case .failure(let error):
+                    logger.error(error)
+                    continuation.resume(returning: nil)
+                }
+            })
+        }
+    }
+
+    /// The free-trial route, HSReplay-API-Client's `HsReplayClient.GetArenaPackages(params)`:
+    /// unauthenticated, and identified by the drafted deck instead. The caller is
+    /// responsible for checking the deck is registered for a trial - see
+    /// `ArenaPackagesManager.fetchPackages()`.
+    static func getArenaPackages(deckId: Int64, accountLo: Int64, playerRegion: Int) async -> ArenaPackages? {
+        let url = "\(HSReplay.arenaCardPackagesFreeUrl)?deck_id=\(deckId)&account_lo=\(accountLo)&player_region=\(playerRegion)"
+        return await getArenaJson(url: url, as: ArenaPackages.self)
     }
 
     // Ports HSReplay-API-Client's two GetDiscoverPoolKeywords overloads: the premium path goes
     // through OAuth (OAuthClient.DataQueries), the trial path sends an X-Trial-Token header
     // (HsReplayClient). Both return the same keyword -> card-ids map.
-    @available(macOS 10.15.0, *)
     static func getDiscoverPoolKeywords() async -> [String: [String]]? {
         return await withCheckedContinuation { continuation in
             startAuthorizedRequest(HSReplay.discoverPoolKeywordsUrl, method: .GET, parameters: [:], completionHandler: { result in
@@ -1158,100 +1183,54 @@ class HSReplayAPI {
         }
     }
 
-    @available(macOS 10.15.0, *)
     static func getDiscoverPoolKeywords(token: String?) async -> [String: [String]]? {
         guard let token = token else {
             return nil
         }
-        return await withCheckedContinuation { continuation in
-            let http = Http(url: HSReplay.discoverPoolKeywordsUrl)
-            _ = http.getPromise(method: .get, headers: ["X-Trial-Token": token]).done { data in
-                guard let data = data else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let keywords: [String: [String]]? = parseResponse(data: data, defaultValue: nil)
-                continuation.resume(returning: keywords)
-            }.catch { error in
-                logger.error(error)
-                continuation.resume(returning: nil)
-            }
+        let http = Http(url: HSReplay.discoverPoolKeywordsUrl)
+        guard let data = await http.getAsync(headers: ["X-Trial-Token": token]) else {
+            return nil
         }
+        let keywords: [String: [String]]? = parseResponse(data: data, defaultValue: nil)
+        return keywords
     }
 
-    @available(macOS 10.15.0, *)
     static func getHeroGuides(gameLanguage: String) async -> BattlegroundsHeroGuidesData? {
-        return await withCheckedContinuation { continuation in
-            let http = Http(url: "\(HSReplay.heroGuidesUrl)?game_language=\(gameLanguage)")
-            _ = http.getPromise(method: .get).done { data in
-                guard let data = data else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let guides: BattlegroundsHeroGuidesData? = parseResponse(data: data, defaultValue: nil)
-                continuation.resume(returning: guides)
-            }.catch { error in
-                logger.error(error)
-                continuation.resume(returning: nil)
-            }
+        let http = Http(url: "\(HSReplay.heroGuidesUrl)?game_language=\(gameLanguage)")
+        guard let data = await http.getAsync() else {
+            return nil
         }
+        let guides: BattlegroundsHeroGuidesData? = parseResponse(data: data, defaultValue: nil)
+        return guides
     }
 
-    @available(macOS 10.15.0, *)
     static func getTrinketGuides(gameLanguage: String) async -> BattlegroundsTrinketGuidesData? {
-        return await withCheckedContinuation { continuation in
-            let http = Http(url: "\(HSReplay.trinketGuidesUrl)?game_language=\(gameLanguage)")
-            _ = http.getPromise(method: .get).done { data in
-                guard let data = data else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let guides: BattlegroundsTrinketGuidesData? = parseResponse(data: data, defaultValue: nil)
-                continuation.resume(returning: guides)
-            }.catch { error in
-                logger.error(error)
-                continuation.resume(returning: nil)
-            }
+        let http = Http(url: "\(HSReplay.trinketGuidesUrl)?game_language=\(gameLanguage)")
+        guard let data = await http.getAsync() else {
+            return nil
         }
+        let guides: BattlegroundsTrinketGuidesData? = parseResponse(data: data, defaultValue: nil)
+        return guides
     }
 
-    @available(macOS 10.15.0, *)
     static func getAnomalyGuides(gameLanguage: String) async -> BattlegroundsAnomalyGuidesData? {
-        return await withCheckedContinuation { continuation in
-            let http = Http(url: "\(HSReplay.anomalyGuidesUrl)?game_language=\(gameLanguage)")
-            _ = http.getPromise(method: .get).done { data in
-                guard let data = data else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let guides: BattlegroundsAnomalyGuidesData? = parseResponse(data: data, defaultValue: nil)
-                continuation.resume(returning: guides)
-            }.catch { error in
-                logger.error(error)
-                continuation.resume(returning: nil)
-            }
+        let http = Http(url: "\(HSReplay.anomalyGuidesUrl)?game_language=\(gameLanguage)")
+        guard let data = await http.getAsync() else {
+            return nil
         }
+        let guides: BattlegroundsAnomalyGuidesData? = parseResponse(data: data, defaultValue: nil)
+        return guides
     }
 
-    @available(macOS 10.15.0, *)
     static func getQuestGuides(gameLanguage: String) async -> BattlegroundsQuestGuidesData? {
-        return await withCheckedContinuation { continuation in
-            let http = Http(url: "\(HSReplay.questGuidesUrl)?game_language=\(gameLanguage)")
-            _ = http.getPromise(method: .get).done { data in
-                guard let data = data else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let guides: BattlegroundsQuestGuidesData? = parseResponse(data: data, defaultValue: nil)
-                continuation.resume(returning: guides)
-            }.catch { error in
-                logger.error(error)
-                continuation.resume(returning: nil)
-            }
+        let http = Http(url: "\(HSReplay.questGuidesUrl)?game_language=\(gameLanguage)")
+        guard let data = await http.getAsync() else {
+            return nil
         }
+        let guides: BattlegroundsQuestGuidesData? = parseResponse(data: data, defaultValue: nil)
+        return guides
     }
 
-    @available(macOS 10.15.0, *)
     static func getTier7TrinketPickStats(parameters: BattlegroundsTrinketPickParams) async -> BattlegroundsTrinketPickStats? {
         return await withCheckedContinuation { continuation in
             let encoder = JSONEncoder()
@@ -1280,38 +1259,102 @@ class HSReplayAPI {
         }
     }
 
-    @available(macOS 10.15.0, *)
     static func getTier7TrinketPickStats(token: String?, parameters: BattlegroundsTrinketPickParams) async -> BattlegroundsTrinketPickStats? {
         guard let token = token else {
             return nil
         }
-        return await withCheckedContinuation { continuation in
-            let encoder = JSONEncoder()
-            var body: Data?
-            do {
-                body = try encoder.encode(parameters)
-                if let body = body {
-                    logger.debug("Sending trinket pick request: \(String(data: body, encoding: .utf8) ?? "ERROR")")
-                }
-            } catch {
-                logger.error(error)
+        let encoder = JSONEncoder()
+        var body: Data?
+        do {
+            body = try encoder.encode(parameters)
+            if let body = body {
+                logger.debug("Sending trinket pick request: \(String(data: body, encoding: .utf8) ?? "ERROR")")
             }
-            guard let body = body else {
-                continuation.resume(returning: nil)
-                return
-            }
-            let http = Http(url: "\(HSReplay.tier7TrinketPickStats)")
-            _ = http.uploadPromise(method: .post, headers: ["Content-Type": "application/json", "X-Trial-Token": token], data: body).done { response in
-                guard let data = response as? Data else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                logger.debug("Response: \(String(data: data, encoding: .utf8) ?? "FAILED")")
-                let bqs: BattlegroundsTrinketPickStats? = parseResponse(data: data, defaultValue: nil)
-                continuation.resume(returning: bqs)
-            }.catch { error in
-                logger.error(error)
-                continuation.resume(returning: nil)
-            }
+        } catch {
+            logger.error(error)
         }
+        guard let body = body else {
+            return nil
+        }
+        let http = Http(url: "\(HSReplay.tier7TrinketPickStats)")
+        guard let data = await http.uploadAsync(method: .post, headers: ["Content-Type": "application/json", "X-Trial-Token": token], data: body) else {
+            return nil
+        }
+        logger.debug("Response: \(String(data: data, encoding: .utf8) ?? "FAILED")")
+        let bqs: BattlegroundsTrinketPickStats? = parseResponse(data: data, defaultValue: nil)
+        return bqs
     }}
+
+// HDT's OAuthTokenRefresher: the server replaces the access token in place on refresh, so refreshes must
+// never overlap. Callers arriving while a refresh is in flight wait for that one instead of starting another.
+final class OAuthTokenRefresher {
+    private static let tokenRefreshMargin: TimeInterval = 5 * 60
+    private static let lock = NSLock()
+    private static var waiters: [(Bool) -> Void]?
+
+    // Without an expiration there is no token to refresh (e.g. not signed in).
+    private static var isFresh: Bool {
+        guard let expiration = Settings.hsReplayOAuthTokenExpiration else {
+            return true
+        }
+        return expiration.timeIntervalSince(Date()) > tokenRefreshMargin
+    }
+
+    static func ensureFresh(_ completion: @escaping (Bool) -> Void) {
+        if isFresh {
+            completion(true)
+            return
+        }
+        logger.debug("OAuth token is about to expire, renewing")
+        refresh(completion)
+    }
+
+    static func refreshRejected(_ rejectedAccessToken: String, _ completion: @escaping (Bool) -> Void) {
+        lock.lock()
+        let isRefreshing = waiters != nil
+        lock.unlock()
+        if !isRefreshing && HSReplayAPI.oauthswift.client.credential.oauthToken != rejectedAccessToken {
+            logger.info("Rejected access token was already replaced")
+            completion(true)
+            return
+        }
+        refresh(completion)
+    }
+
+    static func refresh(_ completion: @escaping (Bool) -> Void) {
+        lock.lock()
+        if waiters != nil {
+            waiters?.append(completion)
+            lock.unlock()
+            return
+        }
+        waiters = [completion]
+        lock.unlock()
+
+        HSReplayAPI.oauthswift.renewAccessToken(withRefreshToken: HSReplayAPI.oauthswift.client.credential.oauthRefreshToken, completionHandler: { result in
+            var success = false
+            switch result {
+            case .success(let (credential, _, parameters)):
+                logger.debug("HSReplay: Refreshed OAuthToken")
+                Settings.hsReplayOAuthToken = credential.oauthToken
+                Settings.hsReplayOAuthRefreshToken = credential.oauthRefreshToken
+                Settings.hsReplayOAuthTokenExpiration = credential.oauthTokenExpiresAt
+                if let scope = parameters["scope"] as? String {
+                    Settings.hsReplayOAuthScope = scope
+                }
+                HSReplayAPI.updateOAuthCredential()
+                success = true
+            case .failure(let error):
+                logger.error("Failed to renew token: \(error)")
+            }
+
+            lock.lock()
+            let pending = waiters ?? []
+            waiters = nil
+            lock.unlock()
+            for waiter in pending {
+                waiter(success)
+            }
+        })
+    }
+}

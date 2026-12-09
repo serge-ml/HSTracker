@@ -345,6 +345,7 @@ enum GameTag: Int, CaseIterable, Codable {
     zombeast = 823,
     modular = 849,
     overkill = 923,
+    amount_healed_this_game = 958,
     literally_unplayable = 1020,
     whizbang_deck_id = 1048,
     shrine = 1057,
@@ -409,9 +410,24 @@ enum GameTag: Int, CaseIterable, Codable {
     objective = 2311,
     dredge = 2332,
     bacon_player_num_hero_buddies_gained = 2346,
+    bacon_heropower_base_hero_id = 2376,
     gametag_2358 = 2358,
     was_discover_option = 2509,
     bacon_buddy_enabled = 2518,
+    bacon_evolution_card_id = 2519,
+    // BACON_SUBSET_* - the tribe a minion also belongs to in the in-game minion
+    // gallery, without actually carrying that race
+    bacon_subset_dragon = 1591,
+    bacon_subset_murloc = 1592,
+    bacon_subset_demon = 1593,
+    bacon_subset_beast = 1594,
+    bacon_subset_mech = 1595,
+    bacon_subset_pirate = 1596,
+    bacon_subset_elementals = 1688,
+    bacon_subset_quillboar = 1845,
+    bacon_subset_naga = 2272,
+    bacon_subset_undead = 2347,
+    bacon_subset_aberration = 4757,
     immolatestage = 2600,
     corpses_spent_this_game = 2639,
     bacon_card_dbid_reward = 2673,
@@ -443,7 +459,12 @@ enum GameTag: Int, CaseIterable, Codable {
     titan_ability_used_1 = 3140,
     titan_ability_used_2 = 3141,
     titan_ability_used_3 = 3142,
+    // Battlegrounds gold cap. HDT casts this raw as (GameTag)3148 because
+    // HearthDb has no named constant for it either; maxresources is a flat 99
+    // in Battlegrounds and never moves.
+    bacon_max_gold = 3148,
     is_bacon_duos_exclusive = 3166,
+    gametag_3224 = 3224,
     tourist = 3228,
     gametag_3236 = 3236,
     current_excavate_tier = 3249,
@@ -476,11 +497,14 @@ enum GameTag: Int, CaseIterable, Codable {
     // Cast raw as (GameTag)3623 in HDT too - HearthDb has no named constant for it either.
     galakrond = 3623,
     imbue = 3626,
+    gametag_3670 = 3670,
     bacon_is_potential_trinket = 3705,
     end_of_turn_trigger = 3744,
     demon_portal_deck = 3808,
     gametag_3809 = 3809,
+    gametag_3873 = 3873,
     bacon_locked_mulligan_hero = 3877,
+    additional_hero_power_index = 3919,
     rewind = 3934,
     gametag_3962 = 3962,
     tavern_spell_attack_increase = 3989,
@@ -502,14 +526,43 @@ enum GameTag: Int, CaseIterable, Codable {
     prepare_revealed = 4459,
     bacon_free_refresh_count = 4536,
     gametag_4629 = 4629,
+    gametag_4468 = 4468,
+    gametag_4469 = 4469,
     gametag_4639 = 4639,
     bacon_fodders_in_refresh = 4664,
     gametag_4696 = 4696,
     gametag_4741 = 4741,
+    gametag_4768 = 4768,
+    gametag_4799 = 4799,
+    gametag_4803 = 4803,
     hidden_script_data_4 = 4830,
     hidden_script_data_5 = 4831,
     hidden_script_data_6 = 4832,
-    bacon_activate_tooltip = 4867
+    dark_gift_entity = 4865,
+    bacon_activate_tooltip = 4867,
+    only_gold_in_guide = 4897,
+    // The Deity the whole lobby builds towards, on the game entity from CREATE_GAME on.
+    bacon_global_old_god_dbid = 4902,
+    // The Deity a Deity Sigil will summon: the sigil carries the Deity's current total
+    // stats, which start at 1/1 and grow with every "Give your Deity +X/+Y". The player
+    // entity carries the same pair as bacon_old_god_attack/bacon_old_god_health, but the
+    // sigil-local ones stay correct per player in duos.
+    bacon_evolution_card_overwrite_atk = 4906,
+    bacon_evolution_card_overwrite_health = 4907,
+    bacon_old_god = 4744,
+    bacon_old_god_attack = 4914,
+    bacon_old_god_health = 4915,
+    // Black Empire: the Old God card marker, and the four flags C'Thun, Eye of the
+    // Empire's counter tracks.
+    old_god = 4754,
+    cthun_ability1_used = 4527,
+    cthun_ability2_used = 4760,
+    cthun_ability3_used = 4769,
+    cthun_ability4_used = 4770,
+    // An assembled card's halves: the dbf ids of the cards its trigger and its
+    // effect were taken from. 1 or less is no card (no half, or one still on offer).
+    craftable_first_half_dbid = 4572,
+    craftable_second_half_dbid = 4573
 
     static var lookup = [String: GameTag]()
     

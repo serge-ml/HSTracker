@@ -7,42 +7,55 @@
 //
 
 import Foundation
-import PromiseKit
+import SwiftUI
 
-class BattlegroundsQuestPickingViewModel: ViewModel {
+// Port of HDT's BattlegroundsQuestPickingViewModel
+// (Controls/Overlay/Battlegrounds/QuestPicking/BattlegroundsQuestPickingViewModel.cs).
+class BattlegroundsQuestPickingViewModel: ObservableObject {
     private var _entities = SynchronizedArray<Entity>()
-    
-    var quests: [BattlegroundsSingleQuestViewModel]? {
-        get {
-            return getProp(nil)
-        }
-        set {
-            setProp(newValue)
+
+    @Published private(set) var quests: [BattlegroundsSingleQuestViewModel]?
+    @Published private var _visibility = false
+
+    let message = OverlayMessageViewModel()
+
+    init() {
+        // The message view model is still the AppKit-era ViewModel, shared with
+        // the trinket picker; republishing its changes here is what keeps the
+        // message this panel draws in sync with it.
+        message.propertyChanged = { [weak self] _ in
+            self?.onMain {
+                self?.objectWillChange.send()
+            }
         }
     }
-    
+
+    // HDT's Visibility, which follows the live card choices, behind
+    // HSTracker's own preference gate.
     var visibility: Bool {
         get {
             if !Settings.showBattlegroundsQuestPicking {
                 return false
             }
-            return getProp(false)
+            return _visibility
         }
         set {
-            setProp(newValue)
+            onMain { self._visibility = newValue }
         }
     }
-    
-    var scaling: Double {
-        get {
-            return getProp(1.0)
-        }
-        set {
-            setProp(newValue)
+
+    // The log reader and the update loop below both call in off the main
+    // thread, and @Published has to be written on it.
+    private func onMain(_ block: @escaping () -> Void) {
+        if Thread.isMainThread {
+            block()
+        } else {
+            DispatchQueue.main.async(execute: block)
         }
     }
-    
-    let message = OverlayMessageViewModel()
+
+    // anim:FadeAnimation.Duration="0:0:0.2" on the quests grid.
+    static let fadeDuration = 0.2
     
     private func expectedQuestCount() -> Int? {
         switch AppDelegate.instance().coreManager.game.turnNumber() {
@@ -52,7 +65,6 @@ class BattlegroundsQuestPickingViewModel: ViewModel {
         }
     }
 
-    @available(macOS 10.15.0, *)
     func onBattlegroundsQuest(questEntity: Entity) async {
         logger.debug("Quest: \(questEntity)")
         if !questEntity.hasCardId {
@@ -68,12 +80,13 @@ class BattlegroundsQuestPickingViewModel: ViewModel {
     
     func reset() {
         _entities.removeAll()
-        quests = nil
-        visibility = false
-        message.clear()
+        onMain {
+            self.quests = nil
+            self._visibility = false
+            self.message.clear()
+        }
     }
-    
-    @available(macOS 10.15.0, *)
+
     func update() async {
         if !Settings.enableTier7Overlay {
             return
@@ -84,11 +97,8 @@ class BattlegroundsQuestPickingViewModel: ViewModel {
         if quests != nil {
             return
         }
-        let userOwnsTier7 = HSReplayAPI.accountData?.is_tier7 ?? false
-        
-        // The trial would have been activated at hero picking. If it is
-        // not active we do not try to activate it here.
-        if !userOwnsTier7 && Tier7Trial.token == nil {
+        // quests are offered after the mulligan, so this only continues a trial from hero picking
+        guard let access = await Tier7Trial.getAccess() else {
             return
         }
         
@@ -104,7 +114,18 @@ class BattlegroundsQuestPickingViewModel: ViewModel {
             logger.error(error)
         }
         
-        let choices = MirrorHelper.getCardChoices()
+        // choices are only reported once revealed, which can lag behind the quest tags (e.g. for Sire Denathrius)
+        var choices = MirrorHelper.getCardChoices()
+        var retries = 0
+        while choices == nil && _entities.count > 0 && retries < 50 {
+            retries += 1
+            do {
+                try await Task.sleep(nanoseconds: 100_000_000)
+            } catch {
+                logger.error(error)
+            }
+            choices = MirrorHelper.getCardChoices()
+        }
         guard let choices else {
             self.message.error()
             return
@@ -117,8 +138,8 @@ class BattlegroundsQuestPickingViewModel: ViewModel {
             return
         }
         
-        guard let questData = Tier7Trial.token != nil ?
-                await HSReplayAPI.getTier7QuestStats(token: Tier7Trial.token, parameters: requestParams) :
+        guard let questData = access.trialToken != nil ?
+                await HSReplayAPI.getTier7QuestStats(token: access.trialToken, parameters: requestParams) :
                     await HSReplayAPI.getTier7QuestStats(parameters: requestParams) else {
             message.error()
             return
@@ -128,14 +149,19 @@ class BattlegroundsQuestPickingViewModel: ViewModel {
             self._entities.first(where: { x in x.cardId == id })
         }
 
-        self.quests = orderedEntries.compactMap { quest in
+        let questViewModels = orderedEntries.compactMap { quest -> BattlegroundsSingleQuestViewModel in
             let reward = quest[.quest_reward_database_id]
             let data = questData.first { x in x.reward_dbf_id == reward }
             if let card = Cards.by(dbfId: reward, collectible: false) {
                 logger.debug("QUEST reward: \(card.name)")
             }
-            
+
             return BattlegroundsSingleQuestViewModel(stats: data)
+        }
+        onMain {
+            withAnimation(.easeInOut(duration: Self.fadeDuration)) {
+                self.quests = questViewModels
+            }
         }
         
         let anomalyAdjusted = questData.any { quest in quest.anomaly_adjusted ?? false }
@@ -146,7 +172,11 @@ class BattlegroundsQuestPickingViewModel: ViewModel {
             guard let liveChoices = MirrorHelper.getCardChoices(), quests != nil else { // Quests is null once Reset is called
                 break
             }
-            visibility = liveChoices.isVisible
+            onMain {
+                withAnimation(.easeInOut(duration: Self.fadeDuration)) {
+                    self._visibility = liveChoices.isVisible
+                }
+            }
 
             do {
                 try await Task.sleep(nanoseconds: 32_000_000)
@@ -173,7 +203,7 @@ class BattlegroundsQuestPickingViewModel: ViewModel {
             return nil
         }
         
-        return BattlegroundsQuestPickParams(hero_dbf_id: heroCard.dbfId, hero_power_dbf_ids: game.player.pastHeroPowers.compactMap({ x in Cards.any(byId: x)?.dbfId }), turn: game.turnNumber(), minion_types: availableRaces.compactMap { x in Int(Race.allCases.firstIndex(of: x)!) }, anomaly_dbf_id: BattlegroundsUtils.getBattlegroundsAnomalyDbfId(game: game.gameEntity), offered_rewards: getOfferedRewards(), game_language: "\(Settings.hearthstoneLanguage ?? .enUS)", game_type: BnetGameType.getGameType(mode: game.currentGameMode, format: game.currentFormat).rawValue, battlegrounds_rating: game.currentBattlegroundsRating)
+        return BattlegroundsQuestPickParams(hero_dbf_id: heroCard.dbfId, hero_power_dbf_ids: game.player.pastHeroPowers.compactMap({ x in Cards.any(byId: x)?.dbfId }), turn: game.turnNumber(), minion_types: availableRaces.compactMap { x in Int(Race.allCases.firstIndex(of: x)!) }, anomaly_dbf_id: BattlegroundsUtils.getBattlegroundsAnomalyDbfId(game: game.gameEntity), deity_dbf_id: BattlegroundsUtils.getBattlegroundsDeityDbfId(game: game.gameEntity), offered_rewards: getOfferedRewards(), game_language: "\(Settings.hearthstoneLanguage ?? .enUS)", game_type: BnetGameType.getGameType(mode: game.currentGameMode, format: game.currentFormat).rawValue, battlegrounds_rating: game.currentBattlegroundsRating)
     }
     
     private func getOfferedRewards() -> [BattlegroundsQuestPickParams.OfferedReward] {

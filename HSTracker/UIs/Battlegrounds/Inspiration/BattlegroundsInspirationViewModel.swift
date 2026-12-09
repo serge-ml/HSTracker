@@ -21,7 +21,6 @@ import SwiftUI
 // isShown lives here rather than in an OverlayElementBehavior as it does in
 // HDT - the SwiftUI overlay has no such thing, and RootOverlayView reads this
 // directly.
-@available(macOS 10.15, *)
 final class BattlegroundsInspirationViewModel: ObservableObject {
     // Four lineups per page, as in HDT's Games getter.
     static let gamesPerPage = 4
@@ -86,11 +85,29 @@ final class BattlegroundsInspirationViewModel: ObservableObject {
     func show() {
         guard AppDelegate.instance().coreManager.game.isBattlegroundsMatch() else { return }
         isShown = true
+        // HDT's ShowBgsInspiration drops the overlay's opacity mask while the
+        // panel is up: it covers the middle of the client, and would otherwise
+        // be shot through by whatever cut-out the cursor last left behind.
+        setOpacityMaskEnabled(false)
     }
 
     @MainActor
     func close() {
         isShown = false
+        setOpacityMaskEnabled(true)
+    }
+
+    // HDT always pairs Reset() with HideBgsInspiration(), so the mask comes back
+    // on either route out of the panel.
+    @MainActor
+    private func setOpacityMaskEnabled(_ enabled: Bool) {
+        guard let mask = AppDelegate.instance().coreManager.game
+            .windowManager.rootOverlay?.viewModel.opacityMask else { return }
+        if enabled {
+            mask.enable()
+        } else {
+            mask.disable()
+        }
     }
 
     // MARK: - Requests
@@ -152,12 +169,7 @@ final class BattlegroundsInspirationViewModel: ObservableObject {
     }
 
     private func makeRequest(keyDbfIds: [Int], boardDbfIds: [Int]) async -> BattlegroundsInspiration? {
-        let userOwnsTier7 = HSReplayAPI.accountData?.is_tier7 ?? false
-        // HDT bails on `RemainingTrials == 0` alone, which also blocks the
-        // request when the trial being spent is the one already active for this
-        // match - the exact case the panel is most likely to be opened in. The
-        // extra token check keeps an active trial working.
-        if !userOwnsTier7 && (Tier7Trial.remainingTrials ?? 0) == 0 && Tier7Trial.token == nil {
+        if !Tier7Trial.isAvailable {
             return nil
         }
 
@@ -180,17 +192,12 @@ final class BattlegroundsInspirationViewModel: ObservableObject {
             lineup_dbf_ids: boardDbfIds
         )
 
-        if userOwnsTier7 {
+        guard let access = await Tier7Trial.getAccess() else {
+            logger.error("Inspiration: unable to start Tier7 trial")
+            return nil
+        }
+        guard let token = access.trialToken else {
             return await HSReplayAPI.getBattlegroundsInspiration(parameters: parameters)
-        }
-
-        guard let acc = MirrorHelper.getAccountId() else {
-            logger.error("Inspiration: unable to get account id for trial token")
-            return nil
-        }
-        guard let token = await Tier7Trial.activate(hi: acc.hi.int64Value, lo: acc.lo.int64Value) else {
-            logger.error("Inspiration: unable to get trial token")
-            return nil
         }
         return await HSReplayAPI.getBattlegroundsInspiration(token: token, parameters: parameters)
     }
@@ -210,6 +217,7 @@ final class BattlegroundsInspirationViewModel: ObservableObject {
     @MainActor
     func reset() {
         isShown = false
+        setOpacityMaskEnabled(true)
         allGames = nil
         page = 1
         titleText = ""

@@ -7,7 +7,6 @@
 //
 
 import Foundation
-import PromiseKit
 import SwiftyBeaver
 import Sentry
 
@@ -44,10 +43,6 @@ class BobsBuddyInvoker {
     
     var input: InputProxy?
     var output: OutputProxy?
-    
-    // True while the current Battlegrounds combat contains a Dr. Boom's Monster, so the per-HEALTH-change reborn
-    // detection in TagChangeActions can skip the entity lookup for the (vast majority of) combats without one.
-    static var currentCombatHasDrBoomsMonster = false
     
     // True in games where an opponent Malorne can be summoned during the current combat (the Bring in the Buddies anomaly)
     static var currentCombatMayHaveOpponentMalorne = false
@@ -120,7 +115,13 @@ class BobsBuddyInvoker {
     private static var _instances = SynchronizedDictionary<String, BobsBuddyInvoker>()
     private static var _currentGameId = ""
     
-    private static let bobsBuddyDisplay = AppDelegate.instance().coreManager.game.windowManager.bobsBuddyPanel
+    // The panel is a RootOverlay child now, and so gated on the SwiftUI
+    // baseline this file is not - hence the protocol, and the optional every
+    // call site below goes through.
+    private static var bobsBuddyDisplay: BobsBuddyDisplay? {
+        return AppDelegate.instance().coreManager.game.windowManager.rootOverlay?.viewModel.bobsBuddy
+        return nil
+    }
     
     private init(key: String) {
         _instanceKey = key
@@ -138,6 +139,11 @@ class BobsBuddyInvoker {
     }
     
     static func instance(gameId: String, turn: Int, createInstanceIfNoneFound: Bool = true) -> BobsBuddyInvoker? {
+        // Mono starts in the background after launch. Until it is up, every caller carries on
+        // without Bob's Buddy, the same as it does for a turn with no instance.
+        guard MonoHelper.isReady else {
+            return nil
+        }
         if _currentGameId != gameId {
             logger.debug("New GameId. Clearing instances...")
             _instances.removeAll()
@@ -172,9 +178,9 @@ class BobsBuddyInvoker {
         return MonoHelper.withMonoThread {
             if game.isBattlegroundsDuosMatch() {
                 snapshotBoardState(turn: game.turnNumber())
-                BobsBuddyInvoker.bobsBuddyDisplay.setState(st: .waitingForTeammates)
+                BobsBuddyInvoker.bobsBuddyDisplay?.setState(st: .waitingForTeammates)
                 DispatchQueue.main.async {
-                    BobsBuddyInvoker.bobsBuddyDisplay.resetText()
+                    BobsBuddyInvoker.bobsBuddyDisplay?.resetText()
                 }
                 if input != nil && (duosInputPlayerTeammate == nil || duosInputOpponentTeammate == nil) {
                     logger.debug("Waiting Teammates. Exiting.")
@@ -225,15 +231,11 @@ class BobsBuddyInvoker {
                 }
             
                 logger.debug("Setting UI state to combat...")
-                BobsBuddyInvoker.bobsBuddyDisplay.setState(st: .combat)
+                BobsBuddyInvoker.bobsBuddyDisplay?.setState(st: .combat)
             
                 func hpAny(_ list: MonoHandle) -> Bool {
-                    let heroPowers = MonoHelper.listItems(obj: list)
-                
-                    return heroPowers.any { obj in
-                        let hp = HeroPowerDataProxy(obj: obj.get())
-                    
-                        return hp.cardId == RebornRite && hp.isActivated
+                    return MonoList<HeroPowerDataProxy>(list).contains { hp in
+                        hp.cardId == RebornRite && hp.isActivated
                     }
                 }
             
@@ -241,131 +243,104 @@ class BobsBuddyInvoker {
                     Thread.sleep(forTimeInterval: Double(LichKingDelay) / 1000.0)
                 }
             
-                _ = runAndDisplaySimulationAsync().catch({ error in
-                    logger.error("Error running simulation: \(error.localizedDescription)")
-                    BobsBuddyInvoker.bobsBuddyDisplay.setErrorState(error: .failedToLoad)
-                    var inputString = ""
-                    if let input = self.input {
-                        inputString = input.unitestCopyableVersion()
-                    }
-                    Influx.sendEvent(eventName: "runSimulation failed", withProperties: [ "error": error.localizedDescription, "input": inputString ])
-                })
+                runAndDisplaySimulation()
             }
         }
     }
     
-    func maybeRunDuosPartialCombat() -> Promise<Bool> {
-        return Promise<Bool> { seal in
-            if input != nil && !(duosInputPlayerTeammate == nil || duosInputOpponentTeammate == nil) {
-                logger.debug("No need to run partial combat, all teammates found. Exiting.")
-                seal.fulfill(false)
-                return
-            }
-            if !shouldRun() {
-                seal.fulfill(false)
-                return
-            }
-            
-            if hasErrorState() {
-                seal.fulfill(false)
-                return
-            }
-            
-            MonoHelper.withMonoThread {
-                state = .combatPartial
-                logger.debug("Setting UI state to combat...")
-            
-                BobsBuddyInvoker.bobsBuddyDisplay.setState(st: .combatPartial)
-                DispatchQueue.main.async {
-                    BobsBuddyInvoker.bobsBuddyDisplay.resetText()
-                }
-            
-                // Enforce input teammate to be null if teammate was not snapshot
-                if input != nil && duosInputPlayerTeammate == nil {
-                    input?.playerTeammate = PlayerProxy(obj: nil)
-                }
-                if input != nil && duosInputOpponentTeammate == nil {
-                    input?.opponentTeammate = PlayerProxy(obj: nil)
-                }
-            
-                _ = runAndDisplaySimulationAsync().done { _ in
-                    seal.fulfill(true)
-                }.catch { error in
-                    logger.debug(error)
-                    seal.fulfill(false)
-                }
-            }
+    func maybeRunDuosPartialCombat() {
+        if input != nil && !(duosInputPlayerTeammate == nil || duosInputOpponentTeammate == nil) {
+            logger.debug("No need to run partial combat, all teammates found. Exiting.")
+            return
         }
-    }
-    
-    func runAndDisplaySimulationAsync() -> Promise<Bool> {
-        return Promise<Bool> { seal in
-            currentOpponentMinions.removeAll()
-            logger.debug("Running simulation...")
-            let startTime = Date()
+        if !shouldRun() {
+            return
+        }
+        
+        if hasErrorState() {
+            return
+        }
+        
+        MonoHelper.withMonoThread {
+            state = .combatPartial
+            logger.debug("Setting UI state to combat...")
+        
+            BobsBuddyInvoker.bobsBuddyDisplay?.setState(st: .combatPartial)
             DispatchQueue.main.async {
-                BobsBuddyInvoker.bobsBuddyDisplay.hidePercentagesShowSpinners()
+                BobsBuddyInvoker.bobsBuddyDisplay?.resetText()
             }
-            _ = runSimulation().done { (result) in
-                guard let top = result, let input = self.input else {
-                    logger.debug("Simulation returned no result. Exiting")
-                    seal.fulfill(false)
-                    return
-                }
-                MonoHelper.withMonoThread {
-                    // extremely fast simulations otherwise make the spinner disappear quickly, making the result feel unreliable
-                    let remainingSpinTime = self.MinimumSpinTime - (Date().timeIntervalSince1970 - startTime.timeIntervalSince1970)
-                    if remainingSpinTime > 0 {
-                        Thread.sleep(forTimeInterval: remainingSpinTime)
-                    }
-                    // Add enum for exit conditions
-                    if top.simulationCount <= 500 && top.getMyExitCondition() ==  .time {
-                        logger.debug("Could not perform enough simulations. Displaying error state and exiting.")
-                        self.errorState = .notEnoughData
-                        BobsBuddyInvoker.bobsBuddyDisplay.setErrorState(error: .notEnoughData)
-                    } else if self.state == .combatPartial {
-                        logger.debug("Displaying partial simulation results")
-                        let winRate = top.winRate
-                        let tieRate = top.tieRate
-                        let lossRate = top.lossRate
-                        let myDeathRate = top.myDeathRate
-                        let theirDeathRate = top.theirDeathRate
-                        let possibleResults = top.getResultDamage()
-                        let friendlyWon = self.duosInputPlayerTeammate == nil
-                        let playerCanDie = input.player.health <= input.damageCap
-                        let opponentCanDie = input.opponent.health <= input.damageCap
-                    
-                        DispatchQueue.main.async {
-                            BobsBuddyInvoker.bobsBuddyDisplay.showPartialDuosSimulation(winRate: winRate, tieRate: tieRate, lossRate: lossRate, playerLethal: theirDeathRate, opponentLethal: myDeathRate, possibleResults: possibleResults, friendlyWon: friendlyWon, playerCanDie: playerCanDie, opponentCanDie: opponentCanDie)
-                        }
-                    } else {
-                        logger.debug("Displaying simulation results")
-                        let winRate = top.winRate
-                        let tieRate = top.tieRate
-                        let lossRate = top.lossRate
-                        let myDeathRate = top.myDeathRate
-                        let theirDeathRate = top.theirDeathRate
-                        let possibleResults = top.getResultDamage()
-                    
-                        DispatchQueue.main.async {
-                            BobsBuddyInvoker.bobsBuddyDisplay.showCompletedSimulation(winRate: winRate, tieRate: tieRate, lossRate: lossRate, playerLethal: theirDeathRate, opponentLethal: myDeathRate, possibleResults: possibleResults)
-                        }
-                    }
-                    self.output = top
-                    seal.fulfill(true)
-                }
-            }.catch({ error in
-                logger.error("Error running simulation: \(error.localizedDescription)")
-                BobsBuddyInvoker.bobsBuddyDisplay.setErrorState(error: .failedToLoad)
-                Influx.sendEvent(eventName: "runSimulation failed", withProperties: [ "error": error.localizedDescription])
-                seal.fulfill(false)
-            })
+        
+            // Enforce input teammate to be null if teammate was not snapshot
+            if input != nil && duosInputPlayerTeammate == nil {
+                input?.playerTeammate = PlayerProxy(obj: nil)
+            }
+            if input != nil && duosInputOpponentTeammate == nil {
+                input?.opponentTeammate = PlayerProxy(obj: nil)
+            }
+        
+            runAndDisplaySimulation()
         }
     }
     
-    func runSimulation() -> Promise<OutputProxy?> {
+    func runAndDisplaySimulation() {
+        currentOpponentMinions.removeAll()
+        logger.debug("Running simulation...")
+        let startTime = Date()
+        DispatchQueue.main.async {
+            BobsBuddyInvoker.bobsBuddyDisplay?.hidePercentagesShowSpinners()
+        }
+        Task {
+            guard let top = await runSimulation(), let input = self.input else {
+                logger.debug("Simulation returned no result. Exiting")
+                return
+            }
+            // extremely fast simulations otherwise make the spinner disappear quickly, making the result feel unreliable
+            let remainingSpinTime = self.MinimumSpinTime - Date().timeIntervalSince(startTime)
+            if remainingSpinTime > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(remainingSpinTime * 1_000_000_000))
+            }
+            MonoHelper.withMonoThread {
+                // Add enum for exit conditions
+                if top.simulationCount <= 500 && top.getMyExitCondition() ==  .time {
+                    logger.debug("Could not perform enough simulations. Displaying error state and exiting.")
+                    self.errorState = .notEnoughData
+                    BobsBuddyInvoker.bobsBuddyDisplay?.setErrorState(error: .notEnoughData)
+                } else if self.state == .combatPartial {
+                    logger.debug("Displaying partial simulation results")
+                    let winRate = top.winRate
+                    let tieRate = top.tieRate
+                    let lossRate = top.lossRate
+                    let myDeathRate = top.myDeathRate
+                    let theirDeathRate = top.theirDeathRate
+                    let possibleResults = top.getResultDamage()
+                    let friendlyWon = self.duosInputPlayerTeammate == nil
+                    let playerCanDie = input.player.health <= input.damageCap
+                    let opponentCanDie = input.opponent.health <= input.damageCap
+                
+                    DispatchQueue.main.async {
+                        BobsBuddyInvoker.bobsBuddyDisplay?.showPartialDuosSimulation(winRate: winRate, tieRate: tieRate, lossRate: lossRate, playerLethal: theirDeathRate, opponentLethal: myDeathRate, possibleResults: possibleResults, friendlyWon: friendlyWon, playerCanDie: playerCanDie, opponentCanDie: opponentCanDie)
+                    }
+                } else {
+                    logger.debug("Displaying simulation results")
+                    let winRate = top.winRate
+                    let tieRate = top.tieRate
+                    let lossRate = top.lossRate
+                    let myDeathRate = top.myDeathRate
+                    let theirDeathRate = top.theirDeathRate
+                    let possibleResults = top.getResultDamage()
+                
+                    DispatchQueue.main.async {
+                        BobsBuddyInvoker.bobsBuddyDisplay?.showCompletedSimulation(winRate: winRate, tieRate: tieRate, lossRate: lossRate, playerLethal: theirDeathRate, opponentLethal: myDeathRate, possibleResults: possibleResults)
+                    }
+                }
+                self.output = top
+            }
+        }
+    }
+    
+    func runSimulation() async -> OutputProxy? {
         logger.info("Starting simulation")
-        return Promise<OutputProxy?> { seal in
+        return await withCheckedContinuation { continuation in
             DispatchQueue.global().async {
                 var result: OutputProxy?
                 
@@ -402,27 +377,14 @@ class BobsBuddyInvoker {
 
                         do {
                             func isLeapFroggerCombo(_ side: MonoHandle) -> Bool {
-                                guard side.get() != nil else {
-                                    return false
+                                let minions = MonoList<MinionProxy>(side)
+                                return minions.count >= 3 && minions.contains { minion in
+                                    minion.get() != nil && minion.cardID == CardIds.NonCollectible.Neutral.Leapfrogger
                                 }
-                                let cnt = MonoHelper.listCount(obj: side)
-                                if cnt < 3 {
-                                    return false
-                                }
-                                for i in 0 ..< cnt {
-                                    let item = MonoHelper.listItem(obj: side, index: Int32(i))
-                                    if item.get() != nil {
-                                        let minion = MinionProxy(obj: item.get())
-                                        if minion.cardID == CardIds.NonCollectible.Neutral.Leapfrogger {
-                                            return true
-                                        }
-                                    }
-                                }
-                                return false
                             }
                             if isLeapFroggerCombo(inp.player.side) || isLeapFroggerCombo(inp.playerTeammate.side) || isLeapFroggerCombo(inp.opponent.side) || isLeapFroggerCombo(inp.opponentTeammate.side) {
                                 at = self.MaxTimeForLeapfrogger
-                            } else if MonoHelper.listCount(obj: inp.player.side) >= 6 || MonoHelper.listCount(obj: inp.opponent.side) >= 6 {
+                            } else if MonoList<MinionProxy>(inp.player.side).count >= 6 || MonoList<MinionProxy>(inp.opponent.side).count >= 6 {
                                 at = self.MaxTimeForComplexBoards
                             }
                             let start = DispatchTime.now()
@@ -496,7 +458,13 @@ class BobsBuddyInvoker {
                         
                             Influx.breadcrumb(eventName: "simulation_complete", withProperties: ["turn": "\(self.game.turnNumber())"])
                         } catch let error as UnsupportedInteraction {
-                            BobsBuddyInvoker.bobsBuddyDisplay.setErrorState(error: .unsupportedInteraction, message: error.message)
+                            BobsBuddyInvoker.bobsBuddyDisplay?.setErrorState(error: .unsupportedInteraction, message: error.message)
+                            result = nil
+                        } catch let error as RuntimeError {
+                            let failure = BobsBuddySimulationFailure(text: error.description)
+                            logger.error("Simulation failed: \(failure.exceptionType) in \(failure.failureFrame ?? "unknown frame")")
+                            failure.report(input: self.input)
+                            BobsBuddyInvoker.bobsBuddyDisplay?.setErrorState(error: failure.errorState)
                             result = nil
                         } catch {
                             var inputString = ""
@@ -509,19 +477,19 @@ class BobsBuddyInvoker {
                                 }
                             })
                             logger.error("Unknown error")
-                            BobsBuddyInvoker.bobsBuddyDisplay.setErrorState(error: .none)
+                            BobsBuddyInvoker.bobsBuddyDisplay?.setErrorState(error: .none)
                             result = nil
                         }
                     } else {
                         logger.error("No input")
                     }
                 }
-                seal.fulfill(result)
+                continuation.resume(returning: result)
             }
         }
     }
     
-    func startShopping(isGameOver: Bool = true) {
+    func startShopping(isGameOver: Bool = false) {
         if !shouldRun() {
             return
         }
@@ -552,7 +520,8 @@ class BobsBuddyInvoker {
         if hasErrorState() {
             return
         }
-        BobsBuddyInvoker.bobsBuddyDisplay.setState(st: wasPreviousStatePartial ? .gameOverAfterPartial : .gameOver)
+        BobsBuddyInvoker.bobsBuddyDisplay?.setLastOutcome(getLastCombatDamageDealt())
+        BobsBuddyInvoker.bobsBuddyDisplay?.setState(st: state)
         validateSimulationResult()
     }
     
@@ -560,7 +529,7 @@ class BobsBuddyInvoker {
         if errorState == .none {
             return false
         }
-        BobsBuddyInvoker.bobsBuddyDisplay.setErrorState(error: errorState)
+        BobsBuddyInvoker.bobsBuddyDisplay?.setErrorState(error: errorState)
         logger.debug("ErrorState=\(errorState)")
         return true
     }
@@ -582,10 +551,15 @@ class BobsBuddyInvoker {
     }
     
     private func getLastCombatDamageDealt() -> Int {
-        if LastAttackingHero != nil {
-            return LastAttackingHeroAttack
+        guard let LastAttackingHero else {
+            return 0
         }
-        return 0
+        // HDT returns this unsigned, which leaves its panel checking the damage
+        // the player *took* against the range it predicted the player would
+        // *deal*. Who swung is known right here, so the damage is signed the
+        // way the simulator's own possibleResults are - positive for damage the
+        // player dealt - and both halves of that check do their job.
+        return LastAttackingHero.isControlled(by: game.player.id) ? LastAttackingHeroAttack : -LastAttackingHeroAttack
     }
     
     private func getLastCombatResult() -> CombatResult {
@@ -746,10 +720,7 @@ class BobsBuddyInvoker {
             return false
         }
 
-        if MonoHelper.listItems(obj: input.opponentTeammate.heroPowers).any({ obj in
-            let hp = HeroPowerDataProxy(obj: obj.get())
-            return hp.cardId == KelThuzadPowerID
-        }) {
+        if MonoList<HeroPowerDataProxy>(input.opponentTeammate.heroPowers).contains(where: { hp in hp.cardId == KelThuzadPowerID }) {
             return true
         }
         return input.opponent.heroIsKelThuzad
@@ -759,8 +730,16 @@ class BobsBuddyInvoker {
         return e?.card.id == "unknown" || e?.cardId.isEmpty ?? false
     }
     
-    func wasHeroPowerActivated(heroPower: Entity?) -> Bool {
-        return (heroPower?.has(tag: GameTag.exhausted) ?? false || heroPower?.has(tag: GameTag.bacon_hero_power_activated) ?? false)
+    func wasHeroPowerActivated(heroPower: Entity?, isDuos: Bool = false) -> Bool {
+        guard let heroPower else {
+            return false
+        }
+        // In Duos, there is a repeat issue with "Embrace Your Rage" and BACON_HERO_POWER_ACTIVATED=1,
+        // but no trigger happens in combat; EXHAUSTED=0 is likely a more reliable signal.
+        if isDuos && heroPower.cardId == CardIds.NonCollectible.Neutral.EmbraceYourRageTavernBrawl {
+            return heroPower.has(tag: GameTag.exhausted)
+        }
+        return heroPower.has(tag: GameTag.exhausted) || heroPower.has(tag: GameTag.bacon_hero_power_activated)
     }
     
     static func getOrderedMinions(board: [Entity]) -> [Entity] {
@@ -781,7 +760,7 @@ class BobsBuddyInvoker {
         minion.maxAttack = Int32(entity[GameTag.atk])
         minion.maxHealth = Int32(entity[GameTag.health])
         minion.taunt = entity.has(tag: GameTag.taunt)
-        minion.div = entity.has(tag: GameTag.divine_shield)
+        minion.div = Int32(entity[.divine_shield])
         if cardIdsWithCleave.contains(cardId) {
             minion.cleave = true
         }
@@ -799,6 +778,21 @@ class BobsBuddyInvoker {
         minion.scriptDataNum2 = Int32(entity[.tag_script_data_num_2])
         minion.scriptDataNum3 = Int32(entity[.tag_script_data_num_3])
         minion.scriptDataNum4 = Int32(entity[.tag_script_data_num_4])
+
+        // Opponent Timewarped Embalmers are revealing TAG_SCRIPT_DATA_NUM_1 incorrectly even when charges
+        // are already spent; TRIGGER_VISUAL=0 at combat snapshot appears to signal none are left
+        if !player, let embalmerClass = TimewarpedEmbalmerProxy._class, MonoHelper.isInstance(obj: minion, klass: embalmerClass),
+           entity.tags.containsKey(.trigger_visual), entity[.trigger_visual] == 0 {
+            minion.scriptDataNum1 = 0
+        }
+
+        // Eclipsion Illidari: SCORE_VALUE_2 is the number of "Immune while Attacking" grants left this turn
+        if let eclipsionClass = EclipsionIllidariProxy._class, MonoHelper.isInstance(obj: minion, klass: eclipsionClass),
+           entity.tags.containsKey(.score_value_2) {
+            var scoreValue2 = Int32(entity[.score_value_2])
+            let boxed = mono_value_box(MonoHelper._monoInstance, mono_get_int32_class(), &scoreValue2)
+            EclipsionIllidariProxy(obj: minion.get()).scoreValue2 = MonoHandle(obj: boxed)
+        }
 
         let dbfId = entity.card.dbfId
         let m1 = entity[.modular_entity_part_1]
@@ -870,6 +864,40 @@ class BobsBuddyInvoker {
                     // due to card effects like persist poet);
                     torethsBlessing.scriptDataNum1 = Int32(entity[.divine_shield])
                     minion.attachEnchantment(enchantment: torethsBlessing)
+                }
+            case CardIds.NonCollectible.Neutral.DrBoomsMonster_BoomingEnchantment:
+                let boomingModule = attachedEntities.first { e in e.cardId == CardIds.NonCollectible.Neutral.DrBoomsMonster_DrBoomsMonsterEnchantment
+                    || e.cardId == CardIds.NonCollectible.Neutral.DrBoomsMonster_DrBoomsMonster2 }
+                let booming = sim.enchantmentFactory.create(cardId: CardIds.NonCollectible.Neutral.DrBoomsMonster_BoomingEnchantment, controlledByPlayer: minion.controlledByPlayer)
+                if let boomingModule, booming.get() != nil {
+                    booming.scriptDataNum1 = Int32(boomingModule[.tag_script_data_num_1])
+                    booming.scriptDataNum2 = Int32(boomingModule[.tag_script_data_num_2])
+                    minion.attachEnchantment(enchantment: booming)
+                }
+            case CardIds.NonCollectible.Neutral.BronzeTimepiece_PreservedInBronzeEnchantment:
+                // Bronze Timepiece trinket adds to a minion's existing Preserved in Bronze enchantment
+                // only when no stat-setting enchantment (tag 3224) was attached after it; otherwise the
+                // game creates a new one. Attach it only in the first case.
+                // When attached, this enchantment is necessary to resolve trigger resolution order
+                let lastPreservedInBronzeId = attachedEntities.filter { e in e.cardId == CardIds.NonCollectible.Neutral.BronzeTimepiece_PreservedInBronzeEnchantment }.map { e in e.id }.max() ?? attached.id
+                let statSetAfterIt = attachedEntities.any { e in e[.gametag_3224] > 0 && e.id > lastPreservedInBronzeId }
+                if attached.id != lastPreservedInBronzeId || statSetAfterIt {
+                    break
+                }
+                let preservedInBronze = sim.enchantmentFactory.create(cardId: CardIds.NonCollectible.Neutral.BronzeTimepiece_PreservedInBronzeEnchantment, controlledByPlayer: minion.controlledByPlayer)
+                if preservedInBronze.get() != nil {
+                    minion.attachEnchantment(enchantment: preservedInBronze)
+                }
+            case CardIds.NonCollectible.Neutral.TrainingCertificate_GraduatedEnchantment:
+                // A Graduated enchantment from a prior combat Training Certificate buff (typically Tarecgosa).
+                // When attached, this enchantment is necessary to resolve trigger resolution order
+                if let graduatedClass = GraduatedProxy._class,
+                   MonoList<MonoHandle>(minion.enchantments).contains(where: { e in MonoHelper.isInstance(obj: e, klass: graduatedClass) }) {
+                    break
+                }
+                let graduated = sim.enchantmentFactory.create(cardId: CardIds.NonCollectible.Neutral.TrainingCertificate_GraduatedEnchantment, controlledByPlayer: minion.controlledByPlayer)
+                if graduated.get() != nil {
+                    minion.attachEnchantment(enchantment: graduated)
                 }
             default:
                 if attached.card.type == .enchantment && !attached.cardId.isEmpty {
@@ -1037,24 +1065,23 @@ class BobsBuddyInvoker {
 
             for gift in gifts {
                 switch gift.cardId {
-                case CardIds.NonCollectible.Neutral.JawsOfDeath:
-                    // Do not attach if START_OF_COMBAT tag was cleared
+                case CardIds.NonCollectible.Neutral.JawsOfDeath,
+                     CardIds.NonCollectible.Neutral.Resistance,
+                     CardIds.NonCollectible.Neutral.Hostility:
+                    // Do not continue if START_OF_COMBAT tag was cleared
                     if host[GameTag.start_of_combat] == 0 {
-                        break
+                        return
                     }
-                    let enchantment = sim.enchantmentFactory.create(cardId: CardIds.NonCollectible.Neutral.JawsOfDeath, controlledByPlayer: minion.controlledByPlayer)
+                    let socEnchantment = sim.enchantmentFactory.create(cardId: gift.cardId, controlledByPlayer: minion.controlledByPlayer)
+                    if socEnchantment.get() != nil {
+                        minion.attachEnchantment(enchantment: socEnchantment)
+                    }
+                case CardIds.NonCollectible.Neutral.OffensiveSacrifice,
+                     CardIds.NonCollectible.Neutral.DefensiveSacrifice,
+                     CardIds.NonCollectible.Neutral.Invulnerability:
+                    let enchantment = sim.enchantmentFactory.create(cardId: gift.cardId, controlledByPlayer: minion.controlledByPlayer)
                     if enchantment.get() != nil {
                         minion.attachEnchantment(enchantment: enchantment)
-                    }
-                case CardIds.NonCollectible.Neutral.OffensiveSacrifice:
-                    let offensiveSacrifice = sim.enchantmentFactory.create(cardId: CardIds.NonCollectible.Neutral.OffensiveSacrifice, controlledByPlayer: minion.controlledByPlayer)
-                    if offensiveSacrifice.get() != nil {
-                        minion.attachEnchantment(enchantment: offensiveSacrifice)
-                    }
-                case CardIds.NonCollectible.Neutral.DefensiveSacrifice:
-                    let defensiveSacrifice = sim.enchantmentFactory.create(cardId: CardIds.NonCollectible.Neutral.DefensiveSacrifice, controlledByPlayer: minion.controlledByPlayer)
-                    if defensiveSacrifice.get() != nil {
-                        minion.attachEnchantment(enchantment: defensiveSacrifice)
                     }
                 default:
                     break
@@ -1080,6 +1107,47 @@ class BobsBuddyInvoker {
         return objective
     }
     
+    /// Builds the Deity that a Deity Sigil will summon. The Deity has no entity of its
+    /// own until it awakens, so until then it exists only as tags on the sigil: the card
+    /// it is going to be, plus the stats it has accumulated.
+    static func getDeityFromSigil(sim: SimulatorProxy, player: Bool, sigil: Entity) -> MinionProxy? {
+        guard let card = Cards.by(dbfId: sigil[.bacon_evolution_card_id], collectible: false) else {
+            return nil
+        }
+
+        let deity = sim.minionFactory.createFromCardid(id: card.id, player: player)
+
+        // Mask of Ancient Ones sets bacon_evolution_card_id to the premium Deity dbf id,
+        // and it stays premium even after the trinket is gone (e.g., Buttons' Growing
+        // Collection is replaced by another hero power). HDT looks the id up in
+        // Cards.TripleToNormalCardIds, which HearthDb builds from the normal card's
+        // bacon_triple_upgrade_minion_id.
+        if isTriple(card) {
+            deity.golden = true
+        }
+
+        // These are the Deity's current total stats, not a bonus on top of the printed
+        // ones: they start at 1/1 when the sigil is created and grow with every "Give
+        // your Deity +X/+Y". The player entity carries the same pair as
+        // bacon_old_god_attack/bacon_old_god_health, but the sigil-local tags stay
+        // correct per player in duos.
+        let attack = Int32(sigil[.bacon_evolution_card_overwrite_atk])
+        let health = Int32(sigil[.bacon_evolution_card_overwrite_health])
+        deity.baseAttack = attack
+        deity.maxAttack = attack
+        deity.baseHealth = health
+        deity.maxHealth = health
+
+        return deity
+    }
+
+    private static func isTriple(_ card: Card) -> Bool {
+        if card.baconTripledBaseMinionId > 0 {
+            return true
+        }
+        return Cards.cards.first { $0.baconTripleUpgradeMinionId == card.dbfId } != nil
+    }
+
     static func getTrinketFromEntity(factory: TrinketFactoryProxy, player: Bool, entity: Entity) -> TrinketProxy {
         // Use LatestCardId, not CardId. A Lesser/Greater Crystal Ball that has transformed into a
         // copy of a trinket keeps its stale token CardId (BACON trinket entities are not updated by
@@ -1127,7 +1195,28 @@ class BobsBuddyInvoker {
             }
             
             // SupportedCards.VerifyCardIsSupported currently only works with TECH_LEVEL > 0.
-            // TODO: as this is implemented in BB and would require a call via Mono            
+            if entity.isMinion {
+                // Results other than "Supported" mean HSTracker knows the card, but BobsBuddy
+                // has not yet been updated for it.
+                let latestCardId = entity.info.latestCardId
+                let result = SupportedCardsProxy.verifyCardIsSupported(cardId: latestCardId)
+
+                // Unknown cards have two issues: 1) If they have effects they have not been implemented yet,
+                // and 2) even if they don't have effects, we would be unable to summon instances of the card
+                // with the correct stats during combat.
+                if result == .unknownCard {
+                    errorState = .unknownCards
+                    throw "Board has unknown cards. Exiting."
+                }
+
+                // For the most part we only care about text changes to cards if we previously had an implementation
+                // for a card. While there can in theory be edge cases where a card is changed in a way where the
+                // old text did not need an implementation, but the new text does, this seems very unlikely.
+                if result == .textChanged && simulator.minionFactory.hasImplementationFor(cardId: latestCardId) {
+                    errorState = .unknownCards
+                    throw "Board has cards with changed text. Exiting."
+                }
+            }
         }
         
         guard let playerGameHero else {
@@ -1201,7 +1290,7 @@ class BobsBuddyInvoker {
                     }
                 }
             }
-            inputPlayer.addHeroPower(heroPowerCardId: heroPower.cardId, friendly: friendly, isActivated: wasHeroPowerActivated(heroPower: heroPower), data: Int32(pHpData), data2: Int32(pHpData2), data3: Int32(pHpData3), attachedMinion: pHpAttachedMinion ?? MonoHandle(), game_id: Int32(heroPower.id))
+            inputPlayer.addHeroPower(heroPowerCardId: heroPower.cardId, friendly: friendly, isActivated: wasHeroPowerActivated(heroPower: heroPower, isDuos: game.isBattlegroundsDuosMatch()), data: Int32(pHpData), data2: Int32(pHpData2), data3: Int32(pHpData3), attachedMinion: pHpAttachedMinion ?? MonoHandle(), game_id: Int32(heroPower.id))
         }
         
         let playerQuests = inputPlayer.quests
@@ -1230,9 +1319,18 @@ class BobsBuddyInvoker {
             MonoHelper.addToList(list: inputPlayer.trinkets, element: BobsBuddyInvoker.getTrinketFromEntity(factory: simulator.trinketFactory, player: friendly, entity: trinket))
         }
         let playerObjectives = inputPlayer.objectives
-        for objective in game.player.objectives {
+        for objective in gamePlayer.objectives {
             // TODO: [Duos] Check if friendly translates to player correctly
-            MonoHelper.addToList(list: playerObjectives, element: BobsBuddyInvoker.getObjectiveFromEntity(factory: simulator.objectiveFactory, player: friendly, entity: objective))
+            let inputObjective = BobsBuddyInvoker.getObjectiveFromEntity(factory: simulator.objectiveFactory, player: friendly, entity: objective)
+
+            // The Deity Sigil carries the Deity it will summon, which is not an entity
+            // anywhere in the game until it awakens mid-combat.
+            if objective.cardId == CardIds.NonCollectible.Neutral.SecretDeityDnt,
+               let deity = BobsBuddyInvoker.getDeityFromSigil(sim: simulator, player: friendly, sigil: objective) {
+                inputObjective.setAttachedMinion(deity)
+            }
+
+            MonoHelper.addToList(list: playerObjectives, element: inputObjective)
         }
         
         let playerSide = BobsBuddyInvoker.getOrderedMinions(board: gamePlayer.board).filter { e in e.isControlled(by: gamePlayer.id) }.map { e in BobsBuddyInvoker.getMinionFromEntity(sim: simulator, player: friendly, entity: e, attachedEntities: getAttachedEntities(entityId: e.id), allEntities: game.entities)}
@@ -1307,9 +1405,23 @@ class BobsBuddyInvoker {
         ? getAttachedEntities(entityId: playerEntity.id).filter { x in x.isInPlay }
         : getAttachedEntities(entityId: playerEntity.id)
 
-        // captured inputPlayer values below are marked as either 'attached' or 'direct'
-        // attached: obtained from GetAttachedEntities (requires isDuosTeammate to work properly in duos games)
-        // direct: comes directly from the playerEntity using GetTag (no special handling needed for duos)
+        // captured inputPlayer values below are marked as: 'attached', 'direct' or 'transfer'
+        // - attached: obtained from getAttachedEntities (requires isDuosTeammate to work properly in duos games)
+        // - direct: comes directly from the playerEntity (no special handling needed for duos)
+        // - transfer: from the opponent's TagTransferPlayerEnchant when one is attached, otherwise direct
+
+        // Each combat the game attaches a TagTransferPlayerEnchant to the OPPONENT player entity, carrying the
+        // opponent's per-game counters under the same tag ids as the player entity.
+        // This matters when the opponent is a ghost, since the killed opponent entity's own copies of those tags
+        // can still hold the previous combat's values at the snapshot.
+        let pTagTransfer = friendly ? nil : playerAttached.first(where: { x in x.cardId == CardIds.NonCollectible.Neutral.TagtransferplayerenchantDnt && x.isInPlay }) // attached
+        let isDuos = game.isBattlegroundsDuosMatch()
+        let readPlayerCounter: (GameTag) -> Int = { tag in
+            if !isDuos, let pTagTransfer {
+                return pTagTransfer[tag] // pTagTransfer when opponent (transfer)
+            }
+            return playerEntity[tag] // playerEntity otherwise (direct)
+        }
         
         let pEternalLegion = playerAttached.first { x in x.cardId == CardIds.NonCollectible.Neutral.EternalKnight_EternalKnightPlayerEnchant }
         if let pEternalLegion {
@@ -1353,14 +1465,6 @@ class BobsBuddyInvoker {
             logger.info("pBeastAttack=\(inputPlayer.beastAttackBonus), pBeastHealth=\(inputPlayer.beastHealthBonus), friendly=\(friendly)")
         }
 
-        // Fang Anklet: a ghost board appears to accumulate the Fangs Out enchantment from the prior player.
-        if !friendly && inputPlayer.heroIsKelThuzad {
-            if let pFangAnklet = playerAttached.first(where: { x in x.cardId == CardIds.NonCollectible.Neutral.FangAnklet_FangAnkletPlayerEnchantDnt }) {
-                inputPlayer.beastAttackBonus += Int32(pFangAnklet[.tag_script_data_num_1]) // attached
-                inputPlayer.beastHealthBonus += Int32(pFangAnklet[.tag_script_data_num_2]) // attached
-            }
-        }
-
         if let pAncestralAutomaton = playerAttached.first(where: { x in x.cardId == CardIds.Invalid.AncestralAutomaton_AncestralAutomatonPlayerEnchantDnt }) {
             inputPlayer.ancestralAutomatonCounter = Int32( pAncestralAutomaton[.tag_script_data_num_1]) // attached
         }
@@ -1377,16 +1481,20 @@ class BobsBuddyInvoker {
             logger.info("pWhelpAttack=\(inputPlayer.whelpAttackBonus), pWhelpHealth=\(inputPlayer.whelpHealthBonus), friendly=\(friendly)")
         }
         
-        inputPlayer.elementalPlayCounter = Int32(game.playerEntity?[.gametag_2878] ?? 0) // direct
+        inputPlayer.elementalPlayCounter = Int32(readPlayerCounter(.gametag_2878)) // direct or transfer
 
-        inputPlayer.elementalsGiveExtraAttack = Int32(game.playerEntity?[.bacon_elemental_buffatkvalue] ?? 0) // direct
-        inputPlayer.elementalsGiveExtraHealth = Int32(game.playerEntity?[.bacon_elemental_buffhealthvalue] ?? 0) // direct
+        inputPlayer.elementalsGiveExtraAttack = Int32(readPlayerCounter(.bacon_elemental_buffatkvalue)) // direct or transfer
+        inputPlayer.elementalsGiveExtraHealth = Int32(readPlayerCounter(.bacon_elemental_buffhealthvalue)) // direct or transfer
 
         logger.info("pEternal=\(inputPlayer.eternalKnightCounter), pEternalLegion=\(inputPlayer.eternalLegionCounter), pUndead=\(inputPlayer.undeadAttackBonus), pElemental=\(inputPlayer.elementalPlayCounter), pElementalExtraAtk=\(inputPlayer.elementalsGiveExtraAttack), pElementalExtraHealth=\(inputPlayer.elementalsGiveExtraHealth), friendly=\(friendly)")
         
-        inputPlayer.piratesSummonCounter = Int32(game.playerEntity?[.gametag_2358] ?? 0) // direct
+        inputPlayer.piratesSummonCounter = Int32(readPlayerCounter(.gametag_2358)) // direct or transfer
         
-        inputPlayer.resourcesSpentThisGame = Int32(game.playerEntity?[.num_resources_spent_this_game] ?? 0) // direct
+        // Number of times this player has Magnetized this game.
+        var magnetizeCounter = Int32(readPlayerCounter(.gametag_3670)) // direct or transfer
+        inputPlayer.magnetizeCounter = MonoHandle(obj: mono_value_box(MonoHelper._monoInstance, mono_get_int32_class(), &magnetizeCounter))
+        
+        inputPlayer.resourcesSpentThisGame = Int32(playerEntity[.num_resources_spent_this_game]) // direct
         
         // The tag is never sent for the opponent — derive the value if there is a Malorne on their board.
         if inputPlayer.resourcesSpentThisGame == 0 && !friendly {
@@ -1395,11 +1503,16 @@ class BobsBuddyInvoker {
             }
         }
         
-        inputPlayer.beastsSummonCounter = Int32(game.playerEntity?[.gametag_3962] ?? 0) // direct
+        inputPlayer.beastsSummonCounter = Int32(readPlayerCounter(.gametag_3962)) // direct or transfer
         
-        inputPlayer.friendlyMinionsDeadLastCombatCounter = Int32(game.playerEntity?[.gametag_2717] ?? 0) // direct
+        inputPlayer.tastyLobsterCounter = Int32(readPlayerCounter(.gametag_4803)) // direct or transfer
         
-        inputPlayer.battlecryCounter = Int32(game.playerEntity?[.gametag_3236] ?? 0) // direct
+        inputPlayer.goldenMinionsPlayedCounter = Int32(readPlayerCounter(.gametag_4799)) // direct or transfer
+        
+        inputPlayer.friendlyMinionsDeadLastCombatCounter = Int32(readPlayerCounter(.gametag_2717)) // direct or transfer
+        
+        // GameTag 3236 is Battlecries "played", whereas GameTag 3873 is Battlecries Triggered (correct one)
+        inputPlayer.battlecryCounter = Int32(readPlayerCounter(.gametag_3873)) // direct or transfer
         
         logger.info("pPirates=\(inputPlayer.piratesSummonCounter), pBeasts=\(inputPlayer.beastsSummonCounter), pDeadLastCombat=\(inputPlayer.friendlyMinionsDeadLastCombatCounter), pBattlecry=\(inputPlayer.battlecryCounter), friendly=\(friendly)")
         
@@ -1415,7 +1528,7 @@ class BobsBuddyInvoker {
         
         logger.info("pBloodGem=+\(inputPlayer.bloodGemAtkBuff)/+\(inputPlayer.bloodGemHealthBuff), friendly=\(friendly)")
         
-        let pTagTransfer = friendly ? nil : playerAttached.first(where: { x in x.cardId == CardIds.NonCollectible.Neutral.TagtransferplayerenchantDnt && x.isInPlay }) // attached (opponent-only transfer enchant)
+        // Direct first: the game writes these two on the player entity again after the transfer.
         inputPlayer.tavernSpellAtkBuff = Int32(playerEntity.has(tag: GameTag.tavern_spell_attack_increase) ?
                                                playerEntity[GameTag.tavern_spell_attack_increase] // direct
                                                : pTagTransfer?[GameTag.tavern_spell_attack_increase] ?? 0) // attached (fallback)
@@ -1424,9 +1537,15 @@ class BobsBuddyInvoker {
                                                   : pTagTransfer?[GameTag.tavern_spell_health_increase] ?? 0) // attached (fallback)
         logger.info("pTavernSpell=+\(inputPlayer.tavernSpellAtkBuff)/+\(inputPlayer.tavernSpellHealthBuff) (opponentTransferEnchant=\(pTagTransfer != nil)), friendly=\(friendly)")
         
-        inputPlayer.tavernSpellCounter = Int32(playerEntity[GameTag.gametag_3088]) // direct
+        inputPlayer.tavernSpellCounter = Int32(readPlayerCounter(.gametag_3088)) // direct or transfer
         
-        inputPlayer.deathrattleCounter = Int32(playerEntity[GameTag.gametag_4639]) // direct
+        inputPlayer.deathrattleCounter = Int32(readPlayerCounter(.gametag_4639)) // direct or transfer
+
+        // Number of cards discarded
+        inputPlayer.discardCounter = Int32(readPlayerCounter(.gametag_4768)) // direct or transfer
+
+        inputPlayer.volumizerAtkBuff = Int32(readPlayerCounter(.gametag_4468)) // direct or transfer
+        inputPlayer.volumizerHealthBuff = Int32(readPlayerCounter(.gametag_4469)) // direct or transfer
          
         if let pHaunted = playerAttached.first(where: { x in x.cardId == CardIds.NonCollectible.Neutral.HauntedCarapace_HauntedCarapacePlayerEnchantDnt }) {
             inputPlayer.hauntedAtkBuff = Int32(pHaunted[GameTag.tag_script_data_num_1]) // attached
@@ -1435,20 +1554,6 @@ class BobsBuddyInvoker {
         }
     }
     
-    private func listAny<T: MonoHandle>(_ list: MonoHandle, _ predicate: (T) -> Bool) -> T? {
-        let count = MonoHelper.listCount(obj: list)
-        var minion: T?
-        for i in 0 ..< count {
-            let item = MonoHelper.listItem(obj: list, index: i).get()
-            let m = T(obj: item)
-            if predicate(m) {
-                minion = m
-                break
-            }
-        }
-        return minion
-    }
-
     func snapshotBoardState(turn: Int) {
         logger.debug("Snapshotting board state...")
 
@@ -1528,24 +1633,6 @@ class BobsBuddyInvoker {
         self.input = input
         self._turn = turn
         
-        // Flag checking for Dr. Boom's Monster (to optimize redundantly checking in TagChangeAction)
-        // Predicate for MinionProxy objects (board)
-        let boomCheckMinion: (MinionProxy) -> Bool = { minion in
-            guard minion.get() != nil else { return false } // Ensure the underlying MonoObject is not nil
-            return minion.cardID == CardIds.NonCollectible.Neutral.DrBoomsMonster || minion.cardID == CardIds.NonCollectible.Neutral.DrBoomsMonster_DrBoomsMonster1
-        }
-        
-        // Predicate for CardEntityProxy objects (hand)
-        let boomCheckCard: (CardEntityProxy) -> Bool = { cardEntity in
-            guard cardEntity.get() != nil else { return false } // Ensure the underlying MonoObject is not nil
-            return cardEntity.id == CardIds.NonCollectible.Neutral.DrBoomsMonster || cardEntity.id == CardIds.NonCollectible.Neutral.DrBoomsMonster_DrBoomsMonster1
-        }
-        
-        BobsBuddyInvoker.currentCombatHasDrBoomsMonster = (listAny(input.player.side, boomCheckMinion) != nil) ||
-                                                          (listAny(input.opponent.side, boomCheckMinion) != nil) || // Corrected: input.player.opponent.side -> input.opponent.side
-                                                          (listAny(input.player.hand, boomCheckCard) != nil) ||
-                                                          (listAny(input.opponent.hand, boomCheckCard) != nil)
-        
         // Flag checking it's possible to summon Malorne during combat (to optimize redundantly checking in TagChangeAction).
         BobsBuddyInvoker.currentCombatMayHaveOpponentMalorne = input.anomaly.get() != nil && input.anomaly.cardID == CardIds.NonCollectible.Neutral.BringInTheBuddies
         
@@ -1572,9 +1659,9 @@ class BobsBuddyInvoker {
             if shouldRun() {
                 let expandAfterError = errorState == .none && Settings.showBobsBuddyDuringCombat
                 errorState = .none
-                BobsBuddyInvoker.bobsBuddyDisplay.setErrorState(error: .none, show: expandAfterError)
+                BobsBuddyInvoker.bobsBuddyDisplay?.setErrorState(error: .none, show: expandAfterError)
                 output = nil
-                _ = runAndDisplaySimulationAsync()
+                runAndDisplaySimulation()
             }
         } else {
             logger.debug("Input changed, but the simulation already re-ran ten times")
@@ -1604,7 +1691,7 @@ class BobsBuddyInvoker {
             }
 
             let entities = getOpponentHandEntities(handEntities: handEntities, simulator: simulator)
-            if let _class = MinionCardEntityProxy._class, entities.filter({ x in MonoHelper.isInstance(obj: x, klass: _class) }).count <= MonoHelper.listItems(obj: handOwner.hand).filter({ x in MonoHelper.isInstance(obj: x, klass: _class) }).count {
+            if let _class = MinionCardEntityProxy._class, entities.filter({ x in MonoHelper.isInstance(obj: x, klass: _class) }).count <= MonoList<MonoHandle>(handOwner.hand).lazy.filter({ x in MonoHelper.isInstance(obj: x, klass: _class) }).count {
                 return
             }
 
@@ -1653,7 +1740,7 @@ class BobsBuddyInvoker {
             var tryDuos = game.isBattlegroundsDuosMatch()
             var tryRerun = false
             if isOpponent && !tryDuos {  // Try to obtain for opponent when not duos
-                let tavishLockAndLoad = listFirst(input.opponent.heroPowers, { (hp: HeroPowerDataProxy) in hp.cardId == CardIds.NonCollectible.Neutral.TavishStormpike_LockAndLoad })
+                let tavishLockAndLoad = MonoList<HeroPowerDataProxy>(input.opponent.heroPowers).first { hp in hp.cardId == CardIds.NonCollectible.Neutral.TavishStormpike_LockAndLoad }
                 if tavishLockAndLoad == nil {
                     tryDuos = true // Will fallback and try duos anyways
                 } else if let tavishLockAndLoad, tavishLockAndLoad.attachedMinion.get() == nil && tavishLockAndLoad.data3 == 0 {
@@ -1678,39 +1765,19 @@ class BobsBuddyInvoker {
 
         MonoHelper.withMonoThread {
             let creatorId = firedMinionEntity[.creator]
-            let sides: [(MonoHandle, Bool)] = [
-                ( input.player.heroPowers, true ),
-                ( input.playerTeammate.get() != nil ? input.playerTeammate.heroPowers : MonoHandle(), true ),
-                ( input.opponent.heroPowers, false ),
-                ( input.opponentTeammate.get() != nil ? input.opponentTeammate.heroPowers : MonoHandle(), false )
-            ]
-            var tavishLockAndLoad: HeroPowerDataProxy?
-            var friendly = false
-            for (heroPowers, sideFriendly) in sides where heroPowers.get() != nil {
-                if let match = listFirst(heroPowers, { (hp: HeroPowerDataProxy) in
-                    hp.cardId
-                    == CardIds.NonCollectible.Neutral.TavishStormpike_LockAndLoad && hp.attachedMinion.get() != nil && hp.attachedMinion.game_id == creatorId }) {
-                    tavishLockAndLoad = match
-                    friendly = sideFriendly
-                    break
-                }
-            }
+            let heroPowers = { (player: PlayerProxy) in player.heroPowers }
+            // Prefer the copy that already captured this minion; fall back to any Lock and Load.
+            let found = findAcrossPlayers(input, heroPowers, { (hp: HeroPowerDataProxy) in
+                hp.cardId == CardIds.NonCollectible.Neutral.TavishStormpike_LockAndLoad
+                && hp.attachedMinion.get() != nil && hp.attachedMinion.game_id == creatorId })
+                ?? findAcrossPlayers(input, heroPowers, { (hp: HeroPowerDataProxy) in
+                    hp.cardId == CardIds.NonCollectible.Neutral.TavishStormpike_LockAndLoad })
         
-            if tavishLockAndLoad == nil {
-                for (heroPowers, sideFriendly) in sides where heroPowers.get() != nil {
-                    if let match = listFirst(heroPowers, { (hp: HeroPowerDataProxy) in
-                        hp.cardId
-                        == CardIds.NonCollectible.Neutral.TavishStormpike_LockAndLoad }) {
-                        tavishLockAndLoad = match
-                        friendly = sideFriendly
-                        break
-                    }
-                }
-            }
-        
-            guard let tavishLockAndLoad else {
+            guard let found else {
                 return
             }
+            let tavishLockAndLoad = found.match
+            let friendly = found.friendly
         
             if tavishLockAndLoad.attachedMinion.get() != nil || tavishLockAndLoad.data3 > 0 {
                 return
@@ -1730,18 +1797,74 @@ class BobsBuddyInvoker {
         }
     }
     
-    private func listFirst<T: MonoHandle>(_ list: MonoHandle, _ predicate: (T) -> Bool) -> T? {
-        let count = MonoHelper.listCount(obj: list)
-        var minion: T?
-        for i in 0 ..< count {
-            let item = MonoHelper.listItem(obj: list, index: i).get()
-            let m = T(obj: item)
-            if predicate(m) {
-                minion = m
-                break
+    /// The populated players on one team, the one fighting this combat first.
+    private func team(_ input: InputProxy, friendly: Bool) -> [PlayerProxy] {
+        let players = friendly ? [ input.player, input.playerTeammate ] : [ input.opponent, input.opponentTeammate ]
+        return players.filter { $0.get() != nil }
+    }
+
+    /// Searches the same list on all four players for the first entry matching `predicate`, and reports
+    /// which team it came from. An entity revealed mid-combat in duos carries nothing saying whose board
+    /// it belongs to, so it can only be attributed by the list it turns up in — which is why every reveal
+    /// handler makes this sweep and needs the `friendly` flag back.
+    private func findAcrossPlayers<T: MonoHandle>(_ input: InputProxy,
+                                                  _ list: (PlayerProxy) -> MonoHandle,
+                                                  _ predicate: (T) -> Bool) -> (match: T, friendly: Bool)? {
+        for friendly in [ true, false ] {
+            for player in team(input, friendly: friendly) {
+                if let match = MonoList<T>(list(player)).first(where: predicate), match.get() != nil {
+                    return (match, friendly)
+                }
             }
         }
-        return minion
+        return nil
+    }
+
+    /// The minion holding `gameId` on one player's captured board.
+    private func boardMinion(on player: PlayerProxy, gameId: Int) -> MinionProxy? {
+        return MonoList<MinionProxy>(player.side).first { $0.gameId == gameId }
+    }
+
+    /// The minion holding `gameId` on any of the four captured boards.
+    private func boardMinion(_ input: InputProxy, gameId: Int) -> MinionProxy? {
+        let players = team(input, friendly: true) + team(input, friendly: false)
+        return players.lazy.compactMap { self.boardMinion(on: $0, gameId: gameId) }.first
+    }
+
+    /// The `Method` a deathrattle delegate points at — the only identity by which two
+    /// `AdditionalDeathrattles` entries can be compared.
+    private static func deathrattleAction(_ deathrattle: MonoHandle) -> UnsafeMutablePointer<MonoObject>? {
+        let obj = deathrattle.get()
+        return mono_property_get_value(mono_class_get_property_from_name(mono_object_get_class(obj), "Method"), obj, nil, nil)
+    }
+
+    /// Replaces, in place, the entries of `minion`'s AdditionalDeathrattles resolving to one of `actions`
+    /// with `replacements`. The simulator fires AdditionalDeathrattles in list order, so the order decides
+    /// summon order — board positions, and which summons no longer fit once the board fills — which is why
+    /// the new entries go back where the first replaced one sat.
+    /// Does nothing and returns false when the list already carries at least as many matching entries as
+    /// there are replacements, i.e. nothing was observed beyond what is already captured.
+    private func replaceAdditionalDeathrattles(on minion: MinionProxy,
+                                               matching actions: [UnsafeMutablePointer<MonoObject>?],
+                                               with replacements: [MonoHandle]) -> Bool {
+        let list = minion.additionalDeathrattles
+        let deathrattles = MonoList<MonoHandle>(list)
+        let currentIndices = deathrattles.indices.filter { actions.contains(BobsBuddyInvoker.deathrattleAction(deathrattles[$0])) }
+
+        if replacements.count <= currentIndices.count {
+            return false
+        }
+
+        var insertAt = Int32(currentIndices.first ?? deathrattles.count)
+        for i in currentIndices.reversed() {
+            MonoHelper.listRemoveAt(obj: list, index: Int32(i))
+        }
+        for newItem in replacements {
+            MonoHelper.listInsert(obj: list, index: insertAt, value: newItem)
+            insertAt += 1
+        }
+        minion.minionUpdatedDuringCombat = true
+        return true
     }
     
     func updateBackToBackSpellBonus(_ backToBackEnchantmentEntity: Entity, _ isOpponent: Bool) {
@@ -1776,24 +1899,15 @@ class BobsBuddyInvoker {
         }
         
         MonoHelper.withMonoThread {
-            var friendly = true
             // True to a "transform", transformedSandyEntity has the same Id as the original Sandy
             // Guard against the snapshot holding the already-transformed copy (non-Sandy minion with same id)
             guard let sandyClass = SandyProxy._class else { return }
-            var sandyMinion = listFirst(input.player.side, { (m: MinionProxy) in MonoHelper.isInstance(obj: m, klass: sandyClass) && m.game_id == transformedSandyEntity.id })
-            if sandyMinion == nil && input.playerTeammate.get() != nil {
-                sandyMinion = listFirst(input.playerTeammate.side, { (m: MinionProxy) in MonoHelper.isInstance(obj: m, klass: sandyClass) && m.game_id == transformedSandyEntity.id })
-            }
-            if sandyMinion == nil {
-                friendly = false
-                sandyMinion = listFirst(input.opponent.side, { (m: MinionProxy) in MonoHelper.isInstance(obj: m, klass: sandyClass) && m.game_id == transformedSandyEntity.id })
-            }
-            if sandyMinion == nil && input.opponentTeammate.get() != nil {
-                sandyMinion = listFirst(input.opponentTeammate.side, { (m: MinionProxy) in MonoHelper.isInstance(obj: m, klass: sandyClass) && m.game_id == transformedSandyEntity.id })
-            }
-            guard let sandyMinion, sandyMinion.get() != nil else {
+            guard let found = findAcrossPlayers(input, { $0.side }, { (m: MinionProxy) in
+                MonoHelper.isInstance(obj: m, klass: sandyClass) && m.game_id == transformedSandyEntity.id }) else {
                 return
             }
+            let sandyMinion = found.match
+            let friendly = found.friendly
 
             let sandy = SandyProxy(obj: sandyMinion.get())
             if sandy.attachedMinion.get() != nil {
@@ -1814,22 +1928,12 @@ class BobsBuddyInvoker {
         }
 
         MonoHelper.withMonoThread {
-            var friendly = true
-        
-            var flobbidinousFloop = listFirst(input.player.heroPowers, { (hp: HeroPowerDataProxy) in hp.game_id == floopEntityId && hp.cardId == CardIds.NonCollectible.Neutral.FlobbidinousFloop_GloriousGloop })
-            if flobbidinousFloop == nil && input.playerTeammate.get() != nil {
-                flobbidinousFloop = listFirst(input.playerTeammate.heroPowers, { (hp: HeroPowerDataProxy) in hp.game_id == floopEntityId && hp.cardId == CardIds.NonCollectible.Neutral.FlobbidinousFloop_GloriousGloop })
-            }
-            if flobbidinousFloop == nil {
-                friendly = false
-                flobbidinousFloop = listFirst(input.opponent.heroPowers, { (hp: HeroPowerDataProxy) in hp.game_id == floopEntityId && hp.cardId == CardIds.NonCollectible.Neutral.FlobbidinousFloop_GloriousGloop })
-            }
-            if flobbidinousFloop == nil && input.opponentTeammate.get() != nil {
-                flobbidinousFloop = listFirst(input.opponentTeammate.heroPowers, { (hp: HeroPowerDataProxy) in hp.game_id == floopEntityId && hp.cardId == CardIds.NonCollectible.Neutral.FlobbidinousFloop_GloriousGloop })
-            }
-            guard let flobbidinousFloop else {
+            guard let found = findAcrossPlayers(input, { $0.heroPowers }, { (hp: HeroPowerDataProxy) in
+                hp.game_id == floopEntityId && hp.cardId == CardIds.NonCollectible.Neutral.FlobbidinousFloop_GloriousGloop }) else {
                 return
             }
+            let flobbidinousFloop = found.match
+            let friendly = found.friendly
             if flobbidinousFloop.attachedMinion.get() != nil {
                 return
             }
@@ -1848,18 +1952,9 @@ class BobsBuddyInvoker {
         }
         
         MonoHelper.withMonoThread {
-            var flobbidinousFloop = listFirst(input.player.heroPowers, { (hp: HeroPowerDataProxy) in hp.game_id == floopEntityId && hp.cardId == CardIds.NonCollectible.Neutral.FlobbidinousFloop_GloriousGloop })
-
-            if flobbidinousFloop == nil && input.playerTeammate.get() != nil {
-                flobbidinousFloop = listFirst(input.playerTeammate.heroPowers, { (hp: HeroPowerDataProxy) in hp.game_id == floopEntityId && hp.cardId == CardIds.NonCollectible.Neutral.FlobbidinousFloop_GloriousGloop })
-            }
-            if flobbidinousFloop == nil {
-                flobbidinousFloop = listFirst(input.opponent.heroPowers, { (hp: HeroPowerDataProxy) in hp.game_id == floopEntityId && hp.cardId == CardIds.NonCollectible.Neutral.FlobbidinousFloop_GloriousGloop })
-            }
-            if flobbidinousFloop == nil && input.opponentTeammate.get() != nil {
-                flobbidinousFloop = listFirst(input.opponentTeammate.heroPowers, { (hp: HeroPowerDataProxy) in hp.game_id == floopEntityId && hp.cardId == CardIds.NonCollectible.Neutral.FlobbidinousFloop_GloriousGloop })
-            }
-            guard let flobbidinousFloop, flobbidinousFloop.attachedMinion.get() == nil && !flobbidinousFloop.attachedMinionCapturedDuringCombat else {
+            guard let flobbidinousFloop = findAcrossPlayers(input, { $0.heroPowers }, { (hp: HeroPowerDataProxy) in
+                hp.game_id == floopEntityId && hp.cardId == CardIds.NonCollectible.Neutral.FlobbidinousFloop_GloriousGloop })?.match,
+                  flobbidinousFloop.attachedMinion.get() == nil && !flobbidinousFloop.attachedMinionCapturedDuringCombat else {
                 return
             }
 
@@ -1875,21 +1970,12 @@ class BobsBuddyInvoker {
         }
 
         MonoHelper.withMonoThread {
-            var friendly = true
-            var summoningSphereTrinket = listFirst(input.player.trinkets, { (t: TrinketProxy) in t.game_id == trinketEntityId && t.cardID == CardIds.NonCollectible.Neutral.SummoningSphere })
-            if summoningSphereTrinket?.get() == nil && input.playerTeammate.get() != nil {
-                summoningSphereTrinket = listFirst(input.playerTeammate.trinkets, { (t: TrinketProxy) in t.game_id == trinketEntityId && t.cardID == CardIds.NonCollectible.Neutral.SummoningSphere })
-            }
-            if summoningSphereTrinket?.get() == nil {
-                friendly = false
-                summoningSphereTrinket = listFirst(input.opponent.trinkets, { (t: TrinketProxy) in t.game_id == trinketEntityId && t.cardID == CardIds.NonCollectible.Neutral.SummoningSphere })
-            }
-            if summoningSphereTrinket?.get() == nil && input.opponentTeammate.get() != nil {
-                summoningSphereTrinket = listFirst(input.opponentTeammate.trinkets, { (t: TrinketProxy) in t.game_id == trinketEntityId && t.cardID == CardIds.NonCollectible.Neutral.SummoningSphere })
-            }
-            guard let summoningSphereTrinket, summoningSphereTrinket.get() != nil else {
+            guard let found = findAcrossPlayers(input, { $0.trinkets }, { (t: TrinketProxy) in
+                t.game_id == trinketEntityId && t.cardID == CardIds.NonCollectible.Neutral.SummoningSphere }) else {
                 return
             }
+            let summoningSphereTrinket = found.match
+            let friendly = found.friendly
             let cl = mono_class_get_name(mono_object_get_class(summoningSphereTrinket.get()))
             var className = "Unknown"
             if let cl {
@@ -1915,17 +2001,9 @@ class BobsBuddyInvoker {
         }
         
         MonoHelper.withMonoThread {
-            var summoningSphereTrinket = listFirst(input.player.trinkets, { (t: TrinketProxy) in t.game_id == trinketEntityId && t.cardID == CardIds.NonCollectible.Neutral.SummoningSphere })
-            if summoningSphereTrinket == nil && input.playerTeammate.get() != nil {
-                summoningSphereTrinket = listFirst(input.playerTeammate.trinkets, { (t: TrinketProxy) in t.game_id == trinketEntityId && t.cardID == CardIds.NonCollectible.Neutral.SummoningSphere })
-            }
-            if summoningSphereTrinket == nil {
-                summoningSphereTrinket = listFirst(input.opponent.trinkets, { (t: TrinketProxy) in t.game_id == trinketEntityId && t.cardID == CardIds.NonCollectible.Neutral.SummoningSphere })
-            }
-            if summoningSphereTrinket == nil && input.opponentTeammate.get() != nil {
-                summoningSphereTrinket = listFirst(input.opponentTeammate.trinkets, { (t: TrinketProxy) in t.game_id == trinketEntityId && t.cardID == CardIds.NonCollectible.Neutral.SummoningSphere })
-            }
-            guard let summoningSphereTrinket, SummoningSphereProxy(obj: summoningSphereTrinket.get()).attachedMinion.get() == nil && !summoningSphereTrinket.trinketUpdatedDuringCombat else {
+            guard let summoningSphereTrinket = findAcrossPlayers(input, { $0.trinkets }, { (t: TrinketProxy) in
+                t.game_id == trinketEntityId && t.cardID == CardIds.NonCollectible.Neutral.SummoningSphere })?.match,
+                  SummoningSphereProxy(obj: summoningSphereTrinket.get()).attachedMinion.get() == nil && !summoningSphereTrinket.trinketUpdatedDuringCombat else {
                 return
             }
 
@@ -1941,19 +2019,8 @@ class BobsBuddyInvoker {
         }
         MonoHelper.withMonoThread {
             // Determine which of the four players owns this Magnanimoose by finding its entity id on one of the captured boards.
-            var playerToUpdate: PlayerProxy?
-            if isPlayerMinion {
-                if listFirst(input.player.side, { (m: MinionProxy) in m.game_id == magnanimooseEntityId }) != nil {
-                    playerToUpdate = input.player
-                } else if input.playerTeammate.get() != nil && listFirst(input.playerTeammate.side, { (m: MinionProxy) in m.game_id == magnanimooseEntityId }) != nil {
-                    playerToUpdate = input.playerTeammate
-                }
-            } else {
-                if listFirst(input.opponent.side, { (m: MinionProxy) in m.game_id == magnanimooseEntityId }) != nil {
-                    playerToUpdate = input.opponent
-                } else if input.opponentTeammate.get() != nil && listFirst(input.opponentTeammate.side, { (m: MinionProxy) in m.game_id == magnanimooseEntityId }) != nil {
-                    playerToUpdate = input.opponentTeammate
-                }
+            var playerToUpdate = team(input, friendly: isPlayerMinion).first { player in
+                boardMinion(on: player, gameId: magnanimooseEntityId) != nil
             }
 
             if playerToUpdate == nil {
@@ -2003,23 +2070,11 @@ class BobsBuddyInvoker {
         guard let input, controller != 0 else {
             return nil
         }
-        let relevantSides = isPlayerMinion
-            ? [ input.player, input.playerTeammate ]
-            : [ input.opponent, input.opponentTeammate ]
-        for player in relevantSides {
-            if player.get() == nil {
-                continue
-            }
-            let side = player.side
-            let cnt = MonoHelper.listCount(obj: side)
-            for i in 0 ..< cnt {
-                let minion = MinionProxy(obj: MonoHelper.listItem(obj: side, index: i).get())
-                if let entity = game.entities[Int(minion.game_id)], entity[GameTag.controller] == controller {
-                    return player
-                }
+        return team(input, friendly: isPlayerMinion).first { player in
+            MonoList<MinionProxy>(player.side).contains { minion in
+                game.entities[Int(minion.game_id)]?[GameTag.controller] == controller
             }
         }
-        return nil
     }
     
     func updateMinionEnchantment(_ enchantmentEntity: Entity, _ attachedToEntityId: Int, _ isPlayerMinion: Bool) {
@@ -2029,18 +2084,7 @@ class BobsBuddyInvoker {
         
         MonoHelper.withMonoThread {
             let targetPlayer = isPlayerMinion ? input.player : input.opponent
-            let side = targetPlayer.side
-            let count = MonoHelper.listCount(obj: side)
-            var minion: MinionProxy?
-            for i in 0 ..< count {
-                let item = MonoHelper.listItem(obj: side, index: i).get()
-                let m = MinionProxy(obj: item)
-                if m.gameId == attachedToEntityId {
-                    minion = m
-                    break
-                }
-            }
-            guard let minion, !minion.minionUpdatedDuringCombat else {
+            guard let minion = boardMinion(on: targetPlayer, gameId: attachedToEntityId), !minion.minionUpdatedDuringCombat else {
                 return
             }
 
@@ -2059,6 +2103,95 @@ class BobsBuddyInvoker {
         }
     }
 
+    /// Attaches a Dark Gift enchantment that was missing at combat setup to the minion holding
+    /// `sourceEntityId`, unless it already has one or copies deathrattles (whose revealed
+    /// enchantment may come from the copied minion instead).
+    private func attachMissingDarkGift(sourceEntityId: Int, cardId: String, enchantmentClass: OpaquePointer?, ignore: (MinionProxy) -> Bool = { _ in false }) {
+        guard let input, updateRevealedEntityValidStates, let enchantmentClass else {
+            return
+        }
+
+        MonoHelper.withMonoThread {
+            guard let minion = boardMinion(input, gameId: sourceEntityId) else {
+                return
+            }
+
+            // Do not proceed if the Dark Gift was already captured
+            if MonoList<MonoHandle>(minion.enchantments).contains(where: { e in MonoHelper.isInstance(obj: e, klass: enchantmentClass) }) {
+                return
+            }
+
+            if ignore(minion) {
+                return
+            }
+
+            if let copiesDeathrattles = ICopiesDeathrattlesProxy._class, MonoHelper.isInstance(obj: minion, klass: copiesDeathrattles) {
+                return
+            }
+
+            let enchantment = SimulatorProxy().enchantmentFactory.create(cardId: cardId, controlledByPlayer: minion.controlledByPlayer)
+            if enchantment.get() == nil {
+                return
+            }
+
+            enchantment.enchantmentUpdatedDuringCombat = true
+            minion.attachEnchantment(enchantment: enchantment)
+
+            tryRerun()
+        }
+    }
+
+    func updateGolemancyEnchantment(_ sourceEntityId: Int) {
+        attachMissingDarkGift(sourceEntityId: sourceEntityId, cardId: GolemancyProxy.cardId, enchantmentClass: GolemancyProxy._class) { minion in
+            // Ignore minions whose innate Deathrattle summons a Golem with the same enchantment
+            guard let darkParadox9 = DarkParadox9Proxy._class else {
+                return false
+            }
+            return MonoHelper.isInstance(obj: minion, klass: darkParadox9)
+        }
+    }
+
+    func updateOffensiveSacrificeEnchantment(_ sourceEntityId: Int) {
+        attachMissingDarkGift(sourceEntityId: sourceEntityId, cardId: CardIds.NonCollectible.Neutral.OffensiveSacrifice, enchantmentClass: OffensiveSacrificeProxy._class)
+    }
+
+    func updateDefensiveSacrificeEnchantment(_ sourceEntityId: Int) {
+        attachMissingDarkGift(sourceEntityId: sourceEntityId, cardId: CardIds.NonCollectible.Neutral.DefensiveSacrifice, enchantmentClass: DefensiveSacrificeProxy._class)
+    }
+
+    func updateSoulFermenterSavedMinions(_ trinketEntityId: Int, _ resummonedEntities: [Entity]) {
+        guard let input, updateRevealedEntityValidStates, let soulFermenterClass = SoulFermenterProxy._class else {
+            return
+        }
+
+        MonoHelper.withMonoThread {
+            let players = team(input, friendly: true) + team(input, friendly: false)
+            func soulFermenters(_ player: PlayerProxy) -> [TrinketProxy] {
+                return MonoList<TrinketProxy>(player.trinkets).filter { t in MonoHelper.isInstance(obj: t, klass: soulFermenterClass) }
+            }
+            guard let side = players.first(where: { p in soulFermenters(p).contains { t in t.game_id == trinketEntityId } }),
+                  let soulFermenter = soulFermenters(side).first(where: { t in t.game_id == trinketEntityId }),
+                  !soulFermenter.trinketUpdatedDuringCombat else {
+                return
+            }
+
+            // Each soul Fermenter accounts for up to 3 minions from THIS combat
+            let extraCount = resummonedEntities.count - 3 * soulFermenters(side).count
+            if extraCount <= 0 {
+                return
+            }
+
+            let simulator = SimulatorProxy()
+            let extraSavedMinions = SoulFermenterProxy(obj: soulFermenter.get()).extraSavedMinions
+            for savedEntity in resummonedEntities.prefix(extraCount) {
+                MonoHelper.addToList(list: extraSavedMinions, element: BobsBuddyInvoker.getMinionFromEntity(sim: simulator, player: soulFermenter.controlledByPlayer, entity: savedEntity, attachedEntities: []))
+            }
+            soulFermenter.trinketUpdatedDuringCombat = true
+
+            tryRerun()
+        }
+    }
+
     func updateTrinketEnchantment(_ enchantmentEntity: Entity, _ trinketEntityId: Int, _ isPlayerTrinket: Bool) {
         guard let input, updateRevealedEntityValidStates else {
             return
@@ -2066,7 +2199,7 @@ class BobsBuddyInvoker {
 
         MonoHelper.withMonoThread {
             let targetPlayer = isPlayerTrinket ? input.player : input.opponent
-            guard let trinket: TrinketProxy = listFirst(targetPlayer.trinkets, { (t: TrinketProxy) in t.game_id == trinketEntityId }),
+            guard let trinket = MonoList<TrinketProxy>(targetPlayer.trinkets).first(where: { t in t.game_id == trinketEntityId }),
                 !trinket.trinketUpdatedDuringCombat else {
                 return
             }
@@ -2087,34 +2220,6 @@ class BobsBuddyInvoker {
     }
 
     static let timewarpedMagnanimooseEnchantment = "BACON_FAKE_Magnanimoose_Enchantment"
-    
-    func updateDrBoomsMonsterReborn(_ sourceEntityId: Int, _ rebornMaxHealth: Int, _ isPlayerMinion: Bool) {
-        guard let input, updateRevealedEntityValidStates else {
-            return
-        }
-        MonoHelper.withMonoThread {
-            // We need to know the magnetized count when a Dr. Boom's Monster is reborn
-            let targetPlayer = isPlayerMinion ? input.player : input.opponent
-            if targetPlayer.magnetizeCounter.get() != nil {
-                return
-            }
-
-            guard let source = listFirst(targetPlayer.side, { (m: MinionProxy) in m.game_id == sourceEntityId
-                && (m.cardID == CardIds.NonCollectible.Neutral.DrBoomsMonster || m.cardID == CardIds.NonCollectible.Neutral.DrBoomsMonster_DrBoomsMonster1) }) else {
-                return
-            }
-
-            let statsGrantedPerMagnetize = source.golden ? 4 : 2
-            var count = (rebornMaxHealth - statsGrantedPerMagnetize) / statsGrantedPerMagnetize
-            if count <= 0 {
-                return
-            }
-
-            let boxedInt = mono_value_box(MonoHelper._monoInstance, mono_get_int32_class(), &count)
-            targetPlayer.magnetizeCounter = MonoHandle(obj: boxedInt)
-            tryRerun()
-        }
-    }
     
     func updateOpponentResourcesSpentThisGame(_ malorneEntityId: Int, _ prevAtk: Int, _ atk: Int, _ golden: Bool) {
         guard let input, updateRevealedEntityValidStates else {
@@ -2155,22 +2260,11 @@ class BobsBuddyInvoker {
         
         MonoHelper.withMonoThread {
             let targetPlayer = isPlayerMinion ? input.player : input.opponent
-            let side = targetPlayer.side
-            let count = MonoHelper.listCount(obj: side)
-            var minion: MinionProxy?
-            for i in 0 ..< count {
-                let item = MonoHelper.listItem(obj: side, index: i).get()
-                let m = MinionProxy(obj: item)
-                if m.gameId == magnanimooseEntityId {
-                    minion = m
-                    break
-                }
-            }
-            guard let minion else {
+            guard let minion = boardMinion(on: targetPlayer, gameId: magnanimooseEntityId) else {
                 return
             }
 
-            if MonoHelper.listItems(obj: minion.enchantments).any({ e in MonoHelper.isInstance(obj: e, klass: TimewarpedMagnanimooseEnchantmentProxy._class!) }) {
+            if MonoList<MonoHandle>(minion.enchantments).contains(where: { e in MonoHelper.isInstance(obj: e, klass: TimewarpedMagnanimooseEnchantmentProxy._class!) }) {
                 return
             }
 
@@ -2204,23 +2298,18 @@ class BobsBuddyInvoker {
         
         MonoHelper.withMonoThread {
             let targetPlayer = isPlayerMinion ? input.player : input.opponent
-            let side = targetPlayer.side
-            let count = MonoHelper.listCount(obj: side)
-            var minion: MinionProxy?
-            for i in 0 ..< count {
-                let item = MonoHelper.listItem(obj: side, index: i).get()
-                let m = MinionProxy(obj: item)
-                if m.gameId == attachedToEntityId {
-                    minion = m
-                    break
-                }
-            }
-
-            guard let minion else {
+            guard let minion = boardMinion(on: targetPlayer, gameId: attachedToEntityId) else {
                 return
             }
 
-            if MonoHelper.listItems(obj: minion.enchantments).any({ e in MonoHelper.isInstance(obj: e, klass: TimewarpedNelliesShipEnchantmentProxy._class!) }) {
+            if let existing = MonoList<MonoHandle>(minion.enchantments).first(where: { e in MonoHelper.isInstance(obj: e, klass: TimewarpedNelliesShipEnchantmentProxy._class!) }) {
+                // A golden ship summons two Pirates; the first call can arrive after the first summon.
+                let existingEnchantment = EnchantmentProxy(obj: existing.get())
+                if !minion.golden || existingEnchantment.scriptDataNum2 != 0 || cardDbfids.count < 2 {
+                    return
+                }
+                existingEnchantment.scriptDataNum2 = Int32(cardDbfids[1])
+                tryRerun()
                 return
             }
 
@@ -2286,21 +2375,11 @@ class BobsBuddyInvoker {
         }
     }
 
-    private func reconcileAutoAssemblerDeathrattles(_ sourceEntityId: Int, _ triggerMultiplier: Int, _ summonedByIsPremium: [Bool]) -> Bool {
+    private func reconcileAutoAssemblerDeathrattles(_ sourceEntityId: Int, _ capturedTriggerMultiplier: Int, _ summonedByIsPremium: [Bool]) -> Bool {
         guard let input = input else { return false }
         
         return MonoHelper.withMonoThread {
-            let sides = [input.player, input.playerTeammate, input.opponent, input.opponentTeammate]
-                .compactMap { $0 }
-        
-            let minion = sides
-                .filter { $0.get() != nil }
-                .map { MonoHelper.listItems(obj: $0.side) }
-                .flatMap { $0 }
-                .map { MinionProxy(obj: $0.get()) }
-                .first(where: { $0.gameId == sourceEntityId })
-        
-            guard let minion, !minion.minionUpdatedDuringCombat else {
+            guard let minion = boardMinion(input, gameId: sourceEntityId), !minion.minionUpdatedDuringCombat else {
                 return false
             }
         
@@ -2309,26 +2388,36 @@ class BobsBuddyInvoker {
                 return false
             }
 
-            // Sneed's New Shredder's innate Deathrattle summons a copy of a hand minion; when that hand
-            // minion is an Ancestral Automaton the observation is indistinguishable from a hidden
-            // magnetized Auto Assembler — do not attribute its summons to a module.
-            if MonoHelper.isInstance(obj: minion, klass: SneedsNewShredderProxy._class!) {
+            if MonoHelper.isInstance(obj: minion, klass: SneedsNewShredderProxy._class!)
+                || MonoHelper.isInstance(obj: minion, klass: KangorsApprenticeProxy._class!) {
                 return false
             }
 
-            let getAction = { (m: MonoHandle) -> UnsafeMutablePointer<MonoObject>? in
-                return mono_property_get_value(mono_class_get_property_from_name(mono_object_get_class(m.get()), "Method"), m.get(), nil, nil)
+            // Deathly Phylactery transiently adds +1 to EXTRA_DEATHRATTLES_ADDITIONAL and then removes it;
+            // Read the tag now, when the phylactery's +1 has been subtracted (titus values do not reduce)
+            var multiplierNow = 1
+            if let source = game.entities[sourceEntityId] {
+                let controller = source[.controller]
+                let controllerEntity = game.entities.values.first { e in e.has(tag: .player_id) && e[.player_id] == controller }
+                multiplierNow += controllerEntity?[.extra_deathrattles_additional] ?? 0
             }
-            let autoAssemblerAction = getAction(AutoAssemblerProxy.deathrattle())
-            let autoAssemblerGoldenAction = getAction(AutoAssemblerProxy.goldenDeathrattle())
+
+            // The stored multiplier was read at the first trigger; if it was higher than now, attribute it to Deathly Phylactery
+            let phylacteryExtra = capturedTriggerMultiplier > multiplierNow ? 1 : 0
+
+            // Use the current value for the divisions below
+            let triggerMultiplier = multiplierNow
+
+            let autoAssemblerActions = [ BobsBuddyInvoker.deathrattleAction(AutoAssemblerProxy.deathrattle()),
+                                         BobsBuddyInvoker.deathrattleAction(AutoAssemblerProxy.goldenDeathrattle()) ]
 
             // Extra deathrattles (e.g., Titus Rivendare) resolve as full repeats of the whole deathrattle list —
             // so the first (observed / triggerMultiplier) are the distinct deathrattles in their real order.
             let isAutoAssembler = MonoHelper.isInstance(obj: minion, klass: AutoAssemblerProxy._class!)
 
             let observedFirings = _observedAutoAssemblerFirings[sourceEntityId] ?? 0
-            let firedDeathrattles = observedFirings / triggerMultiplier
-            let summonedDeathrattles = summonedByIsPremium.count / triggerMultiplier
+            let firedDeathrattles = (observedFirings - phylacteryExtra) / triggerMultiplier
+            let summonedDeathrattles = (summonedByIsPremium.count - phylacteryExtra) / triggerMultiplier
             var automatons = summonedByIsPremium.take(max(summonedDeathrattles, firedDeathrattles))
 
             // A firing the board had no space for leaves no summon to read the premium flag from; repeat the last
@@ -2340,42 +2429,18 @@ class BobsBuddyInvoker {
             // A minion's own innate deathrattles and deathrattles from attached enchantments resolve before these
             // AdditionalDeathrattles, and appear as the leading elements; drop them so automatons map to AdditionalDeathrattles only.
             let leadingCaptured = (isAutoAssembler ? 1 : 0)
-            + MonoHelper.listItems(obj: minion.enchantments).filter { MonoHelper.isInstance(obj: $0, klass: AutoAssemblerEnchantmentProxy._class!) || MonoHelper.isInstance(obj: $0, klass: AutoAssemblerEnchantmentGoldenProxy._class!) }.count
+            + MonoList<MonoHandle>(minion.enchantments).lazy.filter { MonoHelper.isInstance(obj: $0, klass: AutoAssemblerEnchantmentProxy._class!) || MonoHelper.isInstance(obj: $0, klass: AutoAssemblerEnchantmentGoldenProxy._class!) }.count
 
             if leadingCaptured > 0 {
                 automatons = Array(automatons.dropFirst(leadingCaptured))
             }
 
-            // Get any existing AutoAssembler deathrattles already tracked on AdditionalDeathrattles
-            var currentIndices = [Int]()
-            for i in 0 ..< MonoHelper.listCount(obj: minion.additionalDeathrattles) {
-                let deathrattleAction = getAction(MonoHelper.listItem(obj: minion.additionalDeathrattles, index: i))
-                if deathrattleAction == autoAssemblerAction || deathrattleAction == autoAssemblerGoldenAction {
-                    currentIndices.append(Int(i))
-                }
-            }
-
-            // If observed summons not more than entries already captured — nothing to add.
-            if automatons.count <= currentIndices.count {
-                return false
-            }
-
-            // Replace the Auto Assembler entries with the observed sequence, in place: the simulator
-            // fires AdditionalDeathrattles in list order, so the order decides summon order — board
-            // positions, and which summons no longer fit once the board fills.
-            var insertAt = !currentIndices.isEmpty ? Int32(currentIndices[0]) : MonoHelper.listCount(obj: minion.additionalDeathrattles)
-            for i in currentIndices.reversed() {
-                MonoHelper.listRemoveAt(obj: minion.additionalDeathrattles, index: Int32(i))
-            }
-        
             let newDeathrattles = automatons.map { golden in
                 golden ? AutoAssemblerProxy.goldenDeathrattle() : AutoAssemblerProxy.deathrattle()
             }
-            for newItem in newDeathrattles {
-                MonoHelper.listInsert(obj: minion.additionalDeathrattles, index: insertAt, value: newItem)
-                insertAt += 1
+            if !replaceAdditionalDeathrattles(on: minion, matching: autoAssemblerActions, with: newDeathrattles) {
+                return false
             }
-            minion.minionUpdatedDuringCombat = true
 
             let goldenCount = automatons.filter { $0 }.count
             logger.debug("Set \(automatons.count) Auto Assembler deathrattles (\(goldenCount) golden) on \(minion.cardID) (entity \(sourceEntityId), \(summonedByIsPremium.count) Automatons observed, \(triggerMultiplier) triggers per deathrattle)")
@@ -2426,14 +2491,7 @@ class BobsBuddyInvoker {
         guard let input else {
             return false
         }
-        let sides = [ input.player, input.playerTeammate, input.opponent, input.opponentTeammate ]
-        let minion = sides
-            .filter { $0.get() != nil }
-            .map { MonoHelper.listItems(obj: $0.side) }
-            .flatMap { $0 }
-            .map { MinionProxy(obj: $0.get()) }
-            .first(where: { $0.gameId == sourceEntityId })
-        guard let minion, !minion.minionUpdatedDuringCombat else {
+        guard let minion = boardMinion(input, gameId: sourceEntityId), !minion.minionUpdatedDuringCombat else {
             return false
         }
         
@@ -2448,44 +2506,16 @@ class BobsBuddyInvoker {
         // one granted "Crab Riding" entry on AdditionalDeathrattles.
         let crabs = summonedByIsPremium.take(summonedByIsPremium.count / triggerMultiplier)
         
-        let getAction = { (m: MonoHandle) -> UnsafeMutablePointer<MonoObject>? in
-            return mono_property_get_value(mono_class_get_property_from_name(mono_object_get_class(m.get()), "Method"), m.get(), nil, nil)
-        }
-        let crabAction = getAction(GenericDeathrattles.crab())
-        let crabGoldenAction = getAction(GenericDeathrattles.crabGolden())
-        
-        // Get any Crab deathrattles already captured on AdditionalDeathrattles (visible grant enchantments)
-        var currentIndices = [Int]()
-        for i in 0 ..< MonoHelper.listCount(obj: minion.additionalDeathrattles) {
-            let deathrattleAction = getAction(MonoHelper.listItem(obj: minion.additionalDeathrattles, index: i))
-            if deathrattleAction == crabAction {
-                currentIndices.append(Int(i))
-            } else if deathrattleAction == crabGoldenAction {
-                currentIndices.append(Int(i))
-            }
-        }
-        
-        // If observed summons not more than entries already captured — nothing to add.
-        if crabs.count <= currentIndices.count {
-            return false
-        }
-        
-        // Replace the Crab entries with the observed sequence, in place: the simulator fires
-        // AdditionalDeathrattles in list order, so the order decides summon order — board
-        // positions, and which summons no longer fit once the board fills.
-        var insertAt = currentIndices.count > 0 ? Int32(currentIndices[0]) : MonoHelper.listCount(obj: minion.additionalDeathrattles)
-        for i in currentIndices.reversed() {
-            MonoHelper.listRemoveAt(obj: minion.additionalDeathrattles, index: Int32(currentIndices[i]))
-        }
+        let crabActions = [ BobsBuddyInvoker.deathrattleAction(GenericDeathrattles.crab()),
+                            BobsBuddyInvoker.deathrattleAction(GenericDeathrattles.crabGolden()) ]
+
         let newDeathrattles = crabs.map { golden in
             golden ? GenericDeathrattles.crabGolden() : GenericDeathrattles.crab()
         }
-        for newItem in newDeathrattles {
-            MonoHelper.listInsert(obj: minion.additionalDeathrattles, index: insertAt, value: newItem)
-            insertAt += 1
+        if !replaceAdditionalDeathrattles(on: minion, matching: crabActions, with: newDeathrattles) {
+            return false
         }
-        minion.minionUpdatedDuringCombat = true
-        
+
         let goldenCount = crabs.filter { $0 }.count
         logger.debug("Set \(crabs.count) Crab deathrattles (\(goldenCount) golden) on \(minion.cardID) (entity \(sourceEntityId), \(summonedByIsPremium.count) Crabs observed, \(triggerMultiplier) triggers per deathrattle)")
         

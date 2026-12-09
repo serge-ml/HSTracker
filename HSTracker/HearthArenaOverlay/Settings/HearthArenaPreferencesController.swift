@@ -4,12 +4,11 @@
 //
 
 import AppKit
-import Preferences
 
 final class HearthArenaPreferencesController: PreferencePaneController, PreferencePane {
-    var preferencePaneIdentifier = Preferences.PaneIdentifier.hearthArena
+    var preferencePaneIdentifier = PreferencePaneIdentifier.hearthArena
     var preferencePaneTitle = "HearthArena"
-    var toolbarItemIcon =
+    var preferencePaneIcon =
         NSImage(named: "settings-game") ??
         NSImage(size: NSSize(width: 32, height: 32))
 
@@ -338,6 +337,6 @@ final class HearthArenaPreferencesController: PreferencePaneController, Preferen
     }
 }
 
-extension Preferences.PaneIdentifier {
+extension PreferencePaneIdentifier {
     static let hearthArena = Self("heartharena")
 }

@@ -19,7 +19,6 @@ import SwiftUI
 // RootOverlayView's scaled subtree already provides.
 // Reports the rendered height of the Tavern Pinning cluster so the minion
 // browser can shorten itself by exactly that much.
-@available(macOS 10.15, *)
 struct PinningPanelHeightKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
@@ -27,7 +26,6 @@ struct PinningPanelHeightKey: PreferenceKey {
     }
 }
 
-@available(macOS 10.15, *)
 struct BattlegroundsMinionPinningView: View {
     @ObservedObject var viewModel: BattlegroundsMinionPinningViewModel
     let canvasWidth: CGFloat
@@ -49,20 +47,37 @@ struct BattlegroundsMinionPinningView: View {
             ZStack(alignment: .bottomTrailing) {
                 Color.clear
 
-                // The panel and its two buttons: one hit-testable region,
-                // matching the single OverlayExtensions.IsOverlayHitTestVisible
-                // on the outer Border in the XAML.
+                // The panel and its two buttons. HDT carries a single
+                // OverlayExtensions.IsOverlayHitTestVisible on the Border that
+                // wraps all three, and that region is the wrapper's whole
+                // bounding box - which, because the buttons are inset from the
+                // right by 248 and 194, includes 194pt of empty canvas in the
+                // bottom-right corner. That costs HDT nothing: its overlay is a
+                // WPF AllowsTransparency window, so a click over a fully
+                // transparent pixel falls through to Hearthstone even while the
+                // window is taking clicks. macOS has no per-pixel equivalent -
+                // ignoresMouseEvents is all-or-nothing for the whole window -
+                // so reporting the bounding box here claimed that corner too,
+                // and Hearthstone's own quest log and settings cog live in
+                // exactly those 194pt. Each piece therefore reports its own
+                // frame instead, leaving the gap between them click-through.
                 ZStack(alignment: .bottomTrailing) {
                     if viewModel.isExpanded {
                         panel
+                            .reportInteractiveRegion(when: true)
                             .padding(.bottom, Self.panelBottomInset)
                     }
-                    recommendButton
-                        .padding(.trailing, Self.recommendButtonInset)
+                    // Recommending key pieces stays a Tier7 feature; pinning
+                    // individual minions and minion types is free.
+                    if viewModel.isTier7Enabled {
+                        recommendButton
+                            .reportInteractiveRegion(when: true)
+                            .padding(.trailing, Self.recommendButtonInset)
+                    }
                     expandButton
+                        .reportInteractiveRegion(when: true)
                         .padding(.trailing, Self.expandButtonInset)
                 }
-                .reportInteractiveRegion(when: true)
                 // Measured so the minion browser can stop above this cluster
                 // rather than running under it - see the view model's
                 // panelHeight and GuidesTabsView's pinningClearance. HDT reads
@@ -82,10 +97,14 @@ struct BattlegroundsMinionPinningView: View {
 
                 // Sibling of the panel in HDT's root Grid, at Margin="0,0,257,54"
                 // - clear of both the panel's left edge and the button row.
+                // Reported ahead of the padding that places it, for the same
+                // reason as the cluster above: measured after, the region would
+                // also cover the 257pt to its right and the 54pt below it,
+                // which is the bottom-right corner of the game window.
                 compGuidesMarkerSection
+                    .reportInteractiveRegion(when: viewModel.isCompGuidesMarkerPanelVisible)
                     .padding(.trailing, 257)
                     .padding(.bottom, 54)
-                    .reportInteractiveRegion(when: viewModel.isCompGuidesMarkerPanelVisible)
             }
             .frame(width: canvasWidth, height: 1080)
             .onPreferenceChange(PinningPanelHeightKey.self) { height in
@@ -123,17 +142,12 @@ struct BattlegroundsMinionPinningView: View {
     }
 
     // Border Background="#1C2022" with a #4A5256 bottom edge and
-    // Padding="8,0,0,0"; the title's own Margin is "6,6,0,6".
+    // Padding="8,0,0,0"; the title's own Margin is "0,6,0,6".
     private var header: some View {
         HStack(spacing: 0) {
-            Image("tier7-logo")
-                .resizable()
-                .aspectRatio(contentMode: .fit)
-                .frame(width: 14, height: 14)
             Text(String.localizedString("Tavern Pinning", comment: ""))
                 .chunkFive(size: 11)
                 .outlinedText()
-                .padding(.leading, 6)
                 .padding(.vertical, 6)
             Spacer(minLength: 0)
             headerTrailing
@@ -144,10 +158,7 @@ struct BattlegroundsMinionPinningView: View {
         .cornerRadius(3, corners: [.topLeft])
     }
 
-    // The tag and the button pair share one slot: HDT shows the "Tier7 Feature"
-    // tag only while the cursor is away (CogBtnVisibility == Hidden) and the
-    // user is not a Tier7 subscriber, and swaps in the help/settings buttons on
-    // hover.
+    // The help/settings buttons only show while the cursor is on the panel.
     @ViewBuilder
     private var headerTrailing: some View {
         if viewModel.isCogVisible {
@@ -159,13 +170,6 @@ struct BattlegroundsMinionPinningView: View {
                     AppDelegate.instance().openPreferences(pane: .battlegrounds)
                 }) { settingsGlyph }
             }
-        } else if viewModel.isOnTrial {
-            Text(String.localizedString("Tier7 Feature", comment: ""))
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(Color(hex: "#FFB00D"))
-                .padding(.horizontal, 4)
-                .padding(.vertical, 2)
-                .padding(4)
         }
     }
 
@@ -242,11 +246,6 @@ struct BattlegroundsMinionPinningView: View {
                 .padding(.top, 4)
                 .padding(.bottom, 8)
 
-            bulletText("● Comp Guides")
-            exampleImage("comp-pin-example", height: 108)
-                .padding(.top, 4)
-                .padding(.bottom, 8)
-
             bulletText("● Or pin entire minion types below")
 
             gotItButton { viewModel.dismissGuide() }
@@ -282,7 +281,7 @@ struct BattlegroundsMinionPinningView: View {
     // hidden Stretch="Uniform" Image, so the border tracks the art's natural
     // width at the given height. Every one of these heights was picked to make
     // that width fill the row: 121 x 1.794 = 217, 123 x 1.771 = 218,
-    // 108 x 2.013 = 217, and 181 x 0.918 = 166 in the 200pt popup.
+    // and 181 x 0.918 = 166 in the 200pt popup.
     //
     // Here the border stretches to the full row instead and the art letterboxes
     // inside it. That lands closer to HDT than it sounds: WPF's
@@ -595,7 +594,6 @@ struct BattlegroundsMinionPinningView: View {
 // The DataTemplate on the PinnedSlots ItemsControl: a 42x42 rounded cell that
 // is either a pinned card (portrait art, tier badge, an "unpin" X on hover) or
 // the Clear button that ends the list.
-@available(macOS 10.15, *)
 private struct PinnedSlotView: View {
     let slot: BattlegroundsMinionPinningViewModel.PinnedSlot
     let action: () -> Void
@@ -718,7 +716,6 @@ private struct PinnedSlotView: View {
 // HDT gets this for free: PinnedSlotViewModel.CardId's setter rebuilds
 // CardAsset, so the asset is derived from the id rather than fetched once when
 // the cell is created.
-@available(macOS 10.15, *)
 private struct PinnedSlotArt: View {
     let cardId: String
 
@@ -770,7 +767,6 @@ private struct PinnedSlotArt: View {
 // The 55x54.2 footer buttons: #141617 going to #2C3135 on hover, with a
 // #3f4346 border on only some edges so the pair reads as one strip attached to
 // the panel (BorderThickness="1,1,1,0" / "1,1,0,0" / "1,0,1,0" in the XAML).
-@available(macOS 10.15, *)
 private struct PinningFooterButton<Content: View>: View {
     let background: String
     let hoverBackground: String
@@ -811,7 +807,6 @@ private struct PinningFooterButton<Content: View>: View {
 }
 
 // The rounded pill buttons the popups use ("Got it", "YES", "NO").
-@available(macOS 10.15, *)
 private struct PinningTextButton: View {
     let title: String
     let background: String
@@ -842,7 +837,6 @@ private struct PinningTextButton: View {
 
 // Border Name="BtnHelp"/"BtnOptions": 18x18, CornerRadius 3, transparent until
 // hovered (#22FFFFFF), Margin="4".
-@available(macOS 10.15, *)
 private struct HeaderIconButton<Content: View>: View {
     let action: () -> Void
     @ViewBuilder let content: () -> Content
