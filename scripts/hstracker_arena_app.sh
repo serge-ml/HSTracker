@@ -59,10 +59,12 @@ verify_app() {
         fail "Card database is missing from $app"
     test -s "$app/Contents/Resources/Resources/Managed/BobsBuddy.dll" ||
         fail "BobsBuddy.dll is missing from $app"
-    test -s "$app/Contents/Resources/Resources/Managed/arm64/System.Private.CoreLib.dll" ||
-        fail "The arm64 Mono runtime is missing from $app"
-    test -s "$app/Contents/Resources/Resources/Managed/x64/System.Private.CoreLib.dll" ||
-        fail "The x64 Mono runtime is missing from $app"
+    local arch
+    for arch in arm64 x64; do
+        test -s "$app/Contents/Resources/Managed/$arch/System.Private.CoreLib.dll" ||
+            test -s "$app/Contents/Resources/Resources/Managed/$arch/System.Private.CoreLib.dll" ||
+            fail "The $arch Mono runtime is missing from $app"
+    done
     codesign --verify --deep --strict "$app"
     for entitlement in \
         com.apple.security.cs.allow-dyld-environment-variables \

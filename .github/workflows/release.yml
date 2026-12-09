@@ -176,9 +176,9 @@ jobs:
           test -s \
             "$app/Contents/Resources/Resources/Managed/BobsBuddy.dll"
           test -s \
-            "$app/Contents/Resources/Resources/Managed/arm64/System.Private.CoreLib.dll"
+            "$app/Contents/Resources/Managed/arm64/System.Private.CoreLib.dll"
           test -s \
-            "$app/Contents/Resources/Resources/Managed/x64/System.Private.CoreLib.dll"
+            "$app/Contents/Resources/Managed/x64/System.Private.CoreLib.dll"
           test -d "$app/Contents/Frameworks/Sparkle.framework"
           plutil -lint "$plist"
           plutil -lint HSTracker/HSTracker.entitlements
