@@ -54,8 +54,9 @@ verify_app() {
     test -s "$ENTITLEMENTS" || fail "Signing entitlements are missing: $ENTITLEMENTS"
     test "$(bundle_value "$app" CFBundleIdentifier)" = "$BUNDLE_ID" ||
         fail "Unexpected bundle identifier in $app"
-    test -s "$app/Contents/Resources/Resources/Cards/CardDefs.xml" ||
-        fail "CardDefs.xml is missing from $app"
+    test -s "$app/Contents/Resources/CardDefs.bin" ||
+        test -s "$app/Contents/Resources/Resources/Cards/CardDefs.xml" ||
+        fail "Card database is missing from $app"
     test -s "$app/Contents/Resources/Resources/Managed/BobsBuddy.dll" ||
         fail "BobsBuddy.dll is missing from $app"
     test -s "$app/Contents/Resources/Resources/Managed/arm64/System.Private.CoreLib.dll" ||

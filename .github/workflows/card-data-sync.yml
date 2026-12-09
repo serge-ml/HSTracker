@@ -1,0 +1,106 @@
+name: HSTracker Arena card data sync
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 5 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: card-data-sync
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Find the latest HearthSim card database
+        id: cards
+        shell: bash
+        run: |
+          version_file=HSTracker/cards-version.txt
+          current="$(cat "$version_file")"
+          latest="$(
+            git ls-remote --tags --refs https://github.com/HearthSim/hsdata.git |
+            awk '$2 ~ /^refs\/tags\/[1-9][0-9]*$/ {
+              sub(/^refs\/tags\//, "", $2)
+              if ($2 + 0 > max) max = $2 + 0
+            } END { if (max > 0) print max }'
+          )"
+          if ! [[ "$current" =~ ^[1-9][0-9]*$ && "$latest" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Expected numeric build numbers for the pinned and latest card data."
+            exit 1
+          fi
+          if (( latest <= current )); then
+            echo "Card data $current is current."
+            exit 0
+          fi
+
+          for variant in CardDefs.xml CardDefs.Bacon.xml CardDefs.Lettuce.xml; do
+            curl --fail --silent --show-error --head --location --retry 3 \
+              "https://raw.githubusercontent.com/HearthSim/hsdata/$latest/$variant" >/dev/null
+          done
+          echo "version=$latest" >> "$GITHUB_OUTPUT"
+
+      - name: Open or resume the card database pull request
+        if: steps.cards.outputs.version != ''
+        shell: bash
+        env:
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+          VERSION: ${{ steps.cards.outputs.version }}
+        run: |
+          # A repository-scoped token lets both PR CI and post-merge CI run automatically.
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::Configure the repository-scoped UPSTREAM_SYNC_TOKEN secret."
+            exit 1
+          fi
+
+          version_file=HSTracker/cards-version.txt
+          base="$(git rev-parse HEAD)"
+          branch="sync/hsdata-$VERSION-${base:0:10}"
+          existing="$(gh pr list --base "$BASE_BRANCH" --head "$branch" --state all \
+            --json number,state,isCrossRepository \
+            --jq 'map(select(.isCrossRepository | not)) | .[0] // {}')"
+          state="$(jq -r '.state // empty' <<<"$existing")"
+          if [[ -n "$state" && "$state" != OPEN ]]; then
+            echo "The update PR for $branch is already $state."
+            exit 0
+          fi
+
+          remote_sha="$(git ls-remote --heads origin "refs/heads/$branch" | cut -f1)"
+          if [[ -z "$remote_sha" ]]; then
+            git switch -c "$branch"
+            printf '%s\n' "$VERSION" > "$version_file"
+            git add "$version_file"
+            git -c user.name='hstracker-card-data-sync[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "Update Hearthstone card data to $VERSION"
+            gh auth setup-git --hostname github.com
+            # Use the same credential for git and PR creation so the PR runs CI.
+            git push origin "$branch"
+            remote_sha="$(git rev-parse HEAD)"
+          else
+            git fetch origin "refs/heads/$branch"
+          fi
+
+          # Only enable automatic merge for the exact single-file update we expect.
+          [[ "$(git diff --name-only "$base...$remote_sha")" == "$version_file" ]]
+          [[ "$(git show "$remote_sha:$version_file")" == "$VERSION" ]]
+          if [[ -z "$state" ]]; then
+            gh pr create --base "$BASE_BRANCH" --head "$branch" \
+              --title "Update Hearthstone card data to $VERSION" \
+              --body "Update the bundled CardDefs from [HearthSim/hsdata $VERSION](https://github.com/HearthSim/hsdata/tree/$VERSION)."
+          fi
+
+          if [[ "$(gh pr view "$branch" --json autoMergeRequest --jq '.autoMergeRequest == null')" == true ]]; then
+            gh pr merge "$branch" --auto --merge --match-head-commit "$remote_sha"
+          fi
