@@ -113,14 +113,18 @@ class Database {
 
     func loadDatabase(splashscreen: Splashscreen?, withLanguages langs: [Language.Hearthstone]) {
         autoreleasepool {
-            guard let file = Bundle(for: type(of: self)).url(forResource: "CardDefs",
-                                                            withExtension: "bin") else {
-                logger.error("Can't find CardDefs.bin")
-                return
-            }
-            guard let reader = CardDefsReader(url: file) else {
-                logger.error("\(file) is not a readable card database")
-                return
+            let reader: CardDefsReader
+            if let bundledVersion = CardDataUpdater.bundledVersion,
+               let cached = CardDataUpdater.shared.cachedReader(newerThan: bundledVersion) {
+                logger.info("Using cached Hearthstone card data \(cached.version)")
+                reader = cached.reader
+            } else {
+                guard let file = Bundle(for: type(of: self)).url(forResource: "CardDefs", withExtension: "bin"),
+                      let bundledReader = CardDefsReader(url: file) else {
+                    logger.error("Can't read the bundled CardDefs.bin")
+                    return
+                }
+                reader = bundledReader
             }
 
             mainLanguage = langs[0].rawValue

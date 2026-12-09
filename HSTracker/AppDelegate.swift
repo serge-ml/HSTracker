@@ -453,6 +453,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSUserNotificationCenterDele
             coreManager?.game.set(activeDeckId: activeDeck, autoDetected: false)
         }
         
+#if !HSTTEST
+        CardDataUpdater.shared.start()
+#endif
         splashscreen?.close()
         splashscreen = nil
     }

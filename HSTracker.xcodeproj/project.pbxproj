@@ -1547,6 +1547,7 @@
 		B8C942253FCCAF787A2232E1 /* AstralMediator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8D10B6A64E5D6EE3851662F /* AstralMediator.swift */; };
 		B8CB542253130C9F7AB0D806 /* MulliganGuideTrialsExhaustedViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F763EBF84875A096625CC1B /* MulliganGuideTrialsExhaustedViewModel.swift */; };
 		B8CD01012FA0000000CD0101 /* CardDefsBinary.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8CD01002FA0000000CD0100 /* CardDefsBinary.swift */; };
+		C0D7C0010000000000000001 /* CardDataUpdater.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0D7B0010000000000000001 /* CardDataUpdater.swift */; };
 		B8CDDCAD2F3A7B9A004C3E86 /* Reminisce.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8CDDCAC2F3A7B9A004C3E86 /* Reminisce.swift */; };
 		B8CDDCBF2F3D63C8004C3E86 /* TimewarpedMagnanimooseEnchantmentProxy.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8CDDCBE2F3D63C8004C3E86 /* TimewarpedMagnanimooseEnchantmentProxy.swift */; };
 		B8CDDCC12F3D67D2004C3E86 /* WhizbangDecks.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8CDDCC02F3D67D2004C3E86 /* WhizbangDecks.swift */; };
@@ -3603,6 +3604,7 @@
 		B8C2F90E261F530700C31E6A /* GetAccountResult.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GetAccountResult.swift; sourceTree = "<group>"; };
 		B8C33FB0273EF851006DA79E /* MercenariesCoins.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MercenariesCoins.swift; sourceTree = "<group>"; };
 		B8CD01002FA0000000CD0100 /* CardDefsBinary.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = CardDefsBinary.swift; sourceTree = "<group>"; };
+		C0D7B0010000000000000001 /* CardDataUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CardDataUpdater.swift; sourceTree = "<group>"; };
 		B8CDDCAC2F3A7B9A004C3E86 /* Reminisce.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Reminisce.swift; sourceTree = "<group>"; };
 		B8CDDCBE2F3D63C8004C3E86 /* TimewarpedMagnanimooseEnchantmentProxy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimewarpedMagnanimooseEnchantmentProxy.swift; sourceTree = "<group>"; };
 		B8CDDCC02F3D67D2004C3E86 /* WhizbangDecks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhizbangDecks.swift; sourceTree = "<group>"; };
@@ -4624,6 +4626,7 @@
 				439C7E7B1C777CD500D29859 /* Models */,
 				439C7E8C1C777D1C00D29859 /* Database.swift */,
 				B8CD01002FA0000000CD0100 /* CardDefsBinary.swift */,
+				C0D7B0010000000000000001 /* CardDataUpdater.swift */,
 				4305CA461CF434E30048E7EC /* Cards.swift */,
 				43883F1D1DA382BA00A7B79C /* Language.swift */,
 				1C17D2511E82DEE700ED4047 /* RealmHelper.swift */,
@@ -7949,6 +7952,7 @@
 				B854621C2CDEBBC40083BB31 /* VoroneiRecruiter.swift in Sources */,
 				439C7E8D1C777D1C00D29859 /* Database.swift in Sources */,
 				B8CD01012FA0000000CD0101 /* CardDefsBinary.swift in Sources */,
+				C0D7C0010000000000000001 /* CardDataUpdater.swift in Sources */,
 				B8AB599A2744145B00383EC8 /* Collection.swift in Sources */,
 				B86D8A002D95F3A700AB65A5 /* FinjaTheFlyingStar.swift in Sources */,
 				B82029492CD2D2C200C19A8C /* ForebodingFlameEnchantment.swift in Sources */,

@@ -8,8 +8,8 @@
 
 import Foundation
 
-/// Binary re-encoding of HearthSim's `CardDefs.xml`, produced at build time by
-/// `Tools/CardDefsCompiler` and read back by `Database.loadDatabase`.
+/// Binary encoding of HearthSim's `CardDefs.xml`, shared by the build-time
+/// compiler and the background card data updater.
 ///
 /// The bundled XML is pinned by `HSTracker/cards-version.txt` and never changes
 /// for a given build, so there is no reason to pay for parsing 100 MB of it on
@@ -347,15 +347,28 @@ final class CardDefsReader {
                 return
             }
             let entityCount = Int(load(base, 8, UInt32.self))
+            let tagCount = Int(load(base, 12, UInt32.self))
+            let localizedCount = Int(load(base, 16, UInt32.self))
             let languageCount = Int(load(base, 20, UInt32.self))
-            offsets.entity = Int(load(base, 24, UInt64.self))
-            offsets.tag = Int(load(base, 32, UInt64.self))
-            offsets.locTagId = Int(load(base, 40, UInt64.self))
-            offsets.idBlob = Int(load(base, 48, UInt64.self))
-            offsets.languageDir = Int(load(base, 64, UInt64.self))
+            let sectionOffsets = stride(from: 24, through: 64, by: 8).map { load(base, $0, UInt64.self) }
+            guard sectionOffsets.allSatisfy({ $0 <= UInt64(raw.count) }) else { return }
+            let sections = sectionOffsets.map { Int($0) }
+            offsets = (sections[0], sections[1], sections[2], sections[3], sections[5])
+            guard offsets.entity == CardDefsFormat.headerSize,
+                  offsets.tag == offsets.entity + entityCount * CardDefsFormat.entitySize,
+                  offsets.locTagId == offsets.tag + tagCount * CardDefsFormat.tagSize,
+                  offsets.idBlob == offsets.locTagId + localizedCount * CardDefsFormat.locTagIdSize,
+                  offsets.languageDir == offsets.idBlob + sections[4],
+                  offsets.languageDir + languageCount * CardDefsFormat.languageEntrySize <= raw.count else { return }
 
+            var nextLanguageStart = offsets.languageDir + languageCount * CardDefsFormat.languageEntrySize
             for index in 0..<languageCount {
                 let entry = base + offsets.languageDir + index * CardDefsFormat.languageEntrySize
+                let indexes = load(entry, 8, UInt64.self)
+                let blob = load(entry, 16, UInt64.self)
+                guard indexes >= UInt64(nextLanguageStart), indexes <= UInt64(raw.count), blob <= UInt64(raw.count),
+                      blob == indexes + UInt64(localizedCount * CardDefsFormat.stringEntrySize) else { return }
+                nextLanguageStart = Int(blob)
                 let bytes = UnsafeRawBufferPointer(start: entry, count: CardDefsFormat.languageCodeSize)
                 codes.append(String(decoding: bytes, as: UTF8.self))
             }
@@ -402,6 +415,119 @@ final class CardDefsReader {
                                         locTagBase: base + locTagIdOffset,
                                         idBase: base + idBlobOffset))
                 }
+            }
+        }
+    }
+}
+
+final class CardDefsTranscoder: NSObject, XMLParserDelegate {
+    private let writer = CardDefsWriter()
+
+    private var rootElement: String?
+    private var sourceBuild: String?
+    private var localizedTagOpen = false
+    private var language: String?
+    private var text = ""
+
+    private(set) var inputBytes = 0
+    private(set) var entities = 0
+    private(set) var tags = 0
+    private(set) var localized = 0
+
+    enum InputError: LocalizedError {
+        case invalidSource(String, String)
+
+        var errorDescription: String? {
+            switch self {
+            case let .invalidSource(file, reason): return "\(file): \(reason)"
+            }
+        }
+    }
+
+    func addSource(_ source: URL, expectedBuild: Int? = nil) throws {
+        let data = try Data(contentsOf: source, options: .mappedIfSafe)
+        let initialCount = entities
+        rootElement = nil
+        sourceBuild = nil
+        let parser = XMLParser(data: data)
+        parser.shouldResolveExternalEntities = false
+        parser.delegate = self
+        guard parser.parse(), rootElement == "CardDefs", entities > initialCount else {
+            throw InputError.invalidSource(source.lastPathComponent,
+                                           parser.parserError?.localizedDescription ?? "No valid CardDefs entities")
+        }
+        if let expectedBuild, sourceBuild != String(expectedBuild) {
+            throw InputError.invalidSource(source.lastPathComponent, "Expected build \(expectedBuild)")
+        }
+        inputBytes += data.count
+    }
+
+    func write(to url: URL) throws -> Int {
+        let blob = writer.finish()
+        try blob.write(to: url, options: .atomic)
+        return blob.count
+    }
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
+                qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+        if rootElement == nil {
+            rootElement = elementName
+            sourceBuild = attributeDict["build"]
+        }
+        switch elementName {
+        case "Entity":
+            writer.beginEntity(cardId: attributeDict["CardID"] ?? "",
+                               dbfId: Int32(attributeDict["ID"] ?? "0") ?? 0)
+            entities += 1
+        case "Tag":
+            guard let enumID = attributeDict["enumID"], let id = Int32(enumID) else {
+                break
+            }
+            if attributeDict["type"] == "LocString" {
+                writer.beginLocalizedTag(id: id)
+                localizedTagOpen = true
+                localized += 1
+            } else {
+                writer.addTag(id: id, value: Int32(attributeDict["value"] ?? "0") ?? 0)
+                tags += 1
+            }
+        case "ReferencedTag":
+            guard let enumID = attributeDict["enumID"], let id = Int32(enumID) else {
+                break
+            }
+            writer.addReferencedTag(id: id)
+            tags += 1
+        default:
+            // The only elements nested inside a LocString tag are the language
+            // ones; anything else in the file is ignored.
+            if localizedTagOpen {
+                language = elementName
+                text = ""
+            }
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if language != nil {
+            text += string
+        }
+    }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?,
+                qualifiedName qName: String?) {
+        switch elementName {
+        case "Entity":
+            writer.endEntity()
+        case "Tag":
+            if localizedTagOpen {
+                writer.endLocalizedTag()
+                localizedTagOpen = false
+            }
+        default:
+            if let language, language == elementName {
+                writer.addLocalized(language: language, value: text)
+                self.language = nil
+                text = ""
             }
         }
     }
